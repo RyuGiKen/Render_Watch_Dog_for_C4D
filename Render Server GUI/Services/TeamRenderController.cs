@@ -103,6 +103,7 @@ namespace RenderServerGui.Services
                     }
                     catch (Exception ex)
                     {
+                        FileLogger.Exception("tr-loop", ex);
                         LogError(Localizer.Tf("log.tr.errCheck", "检查过程中发生错误: {0}", ex.Message));
                     }
 
@@ -134,6 +135,14 @@ namespace RenderServerGui.Services
                 // 与原程序一致的有效窗口 = 间隔 *(最大挂起 + 1.5)
                 var window = TimeSpan.FromSeconds(_p.CheckIntervalSeconds * (_p.MaxHangCount + 1.5));
                 bool newBugReport = ProcessHealth.IsBugReportRecent(_p.ReportPath, window);
+
+                FileLogger.Diag("tr-check", "PID=" + target.Id
+                    + "  响应=" + responding
+                    + "  端口占用=" + portUsing
+                    + "  崩溃报告在时窗=" + newBugReport
+                    + "  时窗=" + window.TotalSeconds.ToString("F0") + "s"
+                    + "  报告路径=" + _p.ReportPath
+                    + "  报告存在=" + File.Exists(_p.ReportPath));
 
                 if (!responding || !portUsing || newBugReport)
                 {
@@ -253,12 +262,14 @@ namespace RenderServerGui.Services
             Process process = null;
             try
             {
+                FileLogger.Diag("tr-start", "准备启动：exe=" + _p.ExePath + "  exe存在=" + File.Exists(_p.ExePath));
                 process = Process.Start(_p.ExePath);
                 _lastStartTime = DateTime.Now;
                 LogInfo(Localizer.Tf("log.tr.startOk", "启动进程成功. PID: {0}", process.Id));
             }
             catch (Exception ex)
             {
+                FileLogger.Exception("tr-start", ex);
                 LogError(Localizer.Tf("log.tr.startErr", "启动进程失败: {0}", ex.Message));
             }
 

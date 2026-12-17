@@ -91,6 +91,7 @@ log.fr.taskSkipped={0} 被跳過（熔斷）。
 log.fr.sceneMissing=工程檔案不存在，跳過 {0}：{1}
 log.fr.autoDetectExe=已自動定位主程式：{0}
 log.fr.autoDetectReport=已自動定位異常記錄：{0}
+log.fr.pathRelink=主程式版本已變更，行程名稱／異常記錄／快取路徑已一併更新。
 log.fr.missingOnFinish=任務完成但檢測到 {0} 格產物缺失／為空（表中已落定、磁碟無有效檔案）：{1}；下次啟動會重新識別並補渲。
 log.fr.taskDone={0} 完成：已推進 {1}/{2} 影格。
 log.fr.allDone=全部 {0} 個任務處理完畢。

@@ -175,6 +175,99 @@ namespace RenderServerGui.Services
             return Path.Combine(best.FullName, "_bugreports", "_BugReport.txt");
         }
 
+        /// <summary>
+        /// 依据当前安装的可执行文件，按 Maxon 固定的命名规则推导出某模式的一组“预期路径”
+        /// （进程名 / 异常记录 / TeamRender 缓存）。只依赖安装目录里的版本年份与
+        /// %APPDATA%\Maxon 下已存在的版本目录哈希，不要求 _bugreports 目录或 _BugReport.txt
+        /// 已经存在——新装未崩溃过时它们本就不存在。推导不出哈希返回 false，由调用方保持原值或让用户手选，绝不猜错路径。
+        /// </summary>
+        public static bool TryGetExpectedPaths(RenderMode mode, string exePath,
+            out string processName, out string reportPath, out string cachePath)
+        {
+            processName = null; reportPath = null; cachePath = null;
+            if (string.IsNullOrWhiteSpace(exePath)) return false;
+
+            int year = ExeYear(exePath);
+            if (year == 0) return false;
+
+            string hash = FindVersionHash(year);
+            if (hash == null) return false;
+
+            string maxon = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Maxon");
+            string root = "Maxon Cinema 4D " + year + "_" + hash + VariantSuffix(mode);
+
+            processName = Path.GetFileNameWithoutExtension(exePath);
+            reportPath = Path.Combine(maxon, root, "_bugreports", "_BugReport.txt");
+            if (mode == RenderMode.TeamRender)
+                cachePath = Path.Combine(maxon, root, "teamrender_client", "users", "client");
+            return true;
+        }
+
+        /// <summary>
+        /// 从 %APPDATA%\Maxon 下形如 "Maxon Cinema 4D &lt;年&gt;_&lt;哈希&gt;"（可带变体后缀）的目录中
+        /// 提取指定年份的哈希；多个安装取最近修改的那个。找不到返回 null。
+        /// </summary>
+        static string FindVersionHash(int year)
+        {
+            string maxon = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Maxon");
+            if (!Directory.Exists(maxon)) return null;
+
+            string plain = "Maxon Cinema 4D " + year;
+            var re = new Regex(@"^" + Regex.Escape(plain) + @"_([0-9A-Za-z]+)$", RegexOptions.IgnoreCase);
+            var reVar = new Regex(@"^" + Regex.Escape(plain) + @"_([0-9A-Za-z]+)_[0-9A-Za-z]+$", RegexOptions.IgnoreCase);
+
+            string bestHash = null; DateTime bestTime = DateTime.MinValue;
+            try
+            {
+                foreach (var d in Directory.GetDirectories(maxon, plain + "*"))
+                {
+                    var di = new DirectoryInfo(d);
+                    string h = null;
+                    var m = re.Match(di.Name);
+                    if (m.Success) h = m.Groups[1].Value;
+                    else
+                    {
+                        var mv = reVar.Match(di.Name);
+                        if (mv.Success) h = mv.Groups[1].Value;
+                    }
+                    if (h == null) continue;
+                    DateTime t; try { t = di.LastWriteTime; } catch { t = DateTime.MinValue; }
+                    if (t >= bestTime) { bestTime = t; bestHash = h; }
+                }
+            }
+            catch { return null; }
+            return bestHash;
+        }
+
+        /// <summary>
+        /// 取某个主程序 exe 所属的版本年份：优先读文件 ProductVersion（最准），
+        /// 读不到则退回安装目录名里的年份。取不到返回 0（无法判断，调用方应保持原值不动）。
+        /// </summary>
+        public static int ExeYear(string exePath)
+        {
+            if (string.IsNullOrWhiteSpace(exePath)) return 0;
+            int y = YearFromProductVersion(exePath);
+            if (y > 0) return y;
+            string dir = Path.GetDirectoryName(exePath);
+            if (!string.IsNullOrEmpty(dir)) return YearFromFolderName(Path.GetFileName(dir));
+            return 0;
+        }
+
+        /// <summary>
+        /// 从路径中提取 Maxon 版本目录里的年份（"Maxon Cinema 4D &lt;年&gt;" 这个固定片段）。
+        /// 只认这个片段，不在整条路径上盲扫 19xx/20xx——否则用户名（如 2019user）、
+        /// 上级目录名（如 D:\2024\...）里的数字会被当成版本年份，导致版本漂移误判、
+        /// 覆盖用户手填的有效路径。路径里没有该片段时返回 0（视为"无法判断"，调用方应保持原值不动）。
+        /// </summary>
+        public static int VersionYearOf(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return 0;
+            var m = Regex.Match(path, @"Maxon Cinema 4D[\s_]+((19|20)\d{2})", RegexOptions.IgnoreCase);
+            return m.Success ? int.Parse(m.Groups[1].Value) : 0;
+        }
+
         // ---------- helpers ----------
         static string ParseExeFromCommand(string raw)
         {

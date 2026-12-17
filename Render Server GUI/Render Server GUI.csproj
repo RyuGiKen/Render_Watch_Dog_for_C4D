@@ -60,6 +60,7 @@
     <Compile Include="Services\FrameSpec.cs" />
     <Compile Include="Services\FrameStateMap.cs" />
     <Compile Include="Services\Localizer.cs" />
+    <Compile Include="Services\FileLogger.cs" />
     <Compile Include="Services\C4dPathLocator.cs" />
     <Compile Include="Services\C4dRenderSettingsReader.cs" />
     <Compile Include="Services\KeepAwake.cs" />

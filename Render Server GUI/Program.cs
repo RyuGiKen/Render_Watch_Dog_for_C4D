@@ -20,29 +20,57 @@ namespace RenderServerGui
             {
                 if (!createdNew) return; // 已有实例在运行：静默退出
 
+                // 最早期启用文件日志：保证启动阶段的记录与未处理异常都能落盘
+                FileLogger.Init();
+                FileLogger.Diag("startup", "进程启动 PID=" + System.Diagnostics.Process.GetCurrentProcess().Id
+                    + "  exe=" + AppContext.BaseDirectory
+                    + "  OS=" + Environment.OSVersion
+                    + "  64位进程=" + Environment.Is64BitProcess
+                    + "  日志文件=" + FileLogger.CurrentPath);
+
                 // UI 线程异常弹窗且不崩窗；非 UI 线程异常记录并提示
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += OnThreadException;
                 AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
                 // 加载多语言表（exe 目录下 i18n/*.txt）；具体语言在 MainForm 读取配置后设定
-                Localizer.Load(Path.Combine(AppContext.BaseDirectory, "i18n"));
+                string i18nDir = Path.Combine(AppContext.BaseDirectory, "i18n");
+                Localizer.Load(i18nDir);
+                FileLogger.Diag("startup", "多语言表加载完成，目录=" + i18nDir
+                    + "  可用语言数=" + Localizer.Languages.Count);
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new UI.MainForm());
+                try
+                {
+                    Application.Run(new UI.MainForm());
+                    FileLogger.Diag("startup", "主窗体正常退出");
+                }
+                catch (Exception ex)
+                {
+                    // 主窗体构造/消息循环阶段抛出的异常：界面可能尚未可用，只落盘不弹窗
+                    FileLogger.Exception("startup", ex);
+                    ShowError("启动异常", ex);
+                }
+                finally
+                {
+                    FileLogger.Close();
+                }
             }
         }
 
         /// <summary>UI 线程未处理异常的兜底处理。</summary>
         private static void OnThreadException(object sender, ThreadExceptionEventArgs e)
         {
+            FileLogger.Exception("ui-thread", e.Exception);
             ShowError("界面线程异常", e.Exception);
         }
 
         /// <summary>非 UI 线程未处理异常的兜底处理。</summary>
         private static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
         {
+            FileLogger.Exception("domain-unhandled", e.ExceptionObject as Exception);
+            FileLogger.Diag("domain-unhandled", "IsTerminating=" + e.IsTerminating);
             ShowError("后台线程异常", e.ExceptionObject as Exception, e.IsTerminating);
         }
 

@@ -188,6 +188,7 @@ namespace RenderServerGui.Services
             }
             catch (Exception ex)
             {
+                FileLogger.Exception("worker", ex);
                 LogError(Localizer.Tf("log.fr.exception", "调度异常终止: {0}", ex.Message));
                 final = RunnerStatus.Error;
             }
@@ -216,6 +217,15 @@ namespace RenderServerGui.Services
             _frameMap = new FrameStateMap(frames);
             _frameMap.Load(FrameScanner.ScanSettledStatesByFrames(_currentTask.OutputTemplate, frames, _p.CooldownSeconds));
             int settledAtStart = _frameMap.CountSettledAt(0, total - 1);
+            FileLogger.Diag("task", "任务启动：" + _currentTask.DisplayLabel
+                + "  工程=" + _currentTask.SceneFile
+                + "  工程存在=" + File.Exists(_currentTask.SceneFile)
+                + "  输出模板=" + _currentTask.OutputTemplate
+                + "  输出目录存在=" + Directory.Exists(Path.GetDirectoryName(_currentTask.OutputTemplate))
+                + "  帧数=" + total
+                + "  分块=" + _currentTask.MaxChunkLength
+                + "  超时=" + _currentTask.FrameTimeoutSeconds
+                + "  已落定=" + settledAtStart);
             LogInfo(Localizer.Tf("log.fr.stateScan", "帧状态扫描：{0}/{1} 帧已落定，{2} 帧待渲。",
                 settledAtStart, total, total - settledAtStart));
 
@@ -243,6 +253,11 @@ namespace RenderServerGui.Services
 
                     BlockOutcome oc = RunBlock(fa, fb);
                     ApplyBlockResult(fa, fb, oc);
+                    FileLogger.Diag("loop", "块结束：索引[" + fa + "," + fb + "] 帧[" + _frameMap.FrameAt(fa) + "," + _frameMap.FrameAt(fb) + "]"
+                        + "  结果=" + oc
+                        + "  块内首个未落定索引=" + _frameMap.FirstUnsettledAt(fa, fb)
+                        + "  焦点失败计数=" + focusFail
+                        + "  连续卡起点=" + consecStall);
                     if (oc == BlockOutcome.Abort) { _stopRequested = true; break; }
 
                     if (oc == BlockOutcome.SuccessKilled)
@@ -296,6 +311,7 @@ namespace RenderServerGui.Services
                 if (_stopRequested) break;
                 if (consecStall >= CircuitBreakerBlocks)
                 {
+                    FileLogger.Diag("loop", "触发熔断：连续 " + consecStall + " 块原地卡起点，跳过任务 " + _currentTask.DisplayLabel);
                     LogError(Localizer.Tf("log.fr.circuitBreak", "连续 {0} 块都在起点即失败、毫无进展，疑似资产缺失/未烘缓存/授权等全局问题，跳过当前任务。", consecStall));
                     return false;
                 }
@@ -314,25 +330,41 @@ namespace RenderServerGui.Services
         private BlockOutcome RunBlock(int fa, int fb)
         {
             Process process = null;
+            ProcessStartInfo psi = null;   // 提升到 try 外，便于异常时把实际启动参数落盘
             // fa/fb 是帧列表索引；a/b 为对应绝对帧号，供命令行与日志使用
             int a = _frameMap.FrameAt(fa);
             int b = _frameMap.FrameAt(fb);
             try
             {
-                if (a < 0 || b < a) return BlockOutcome.Abort;
-                var psi = new ProcessStartInfo
+                if (a < 0 || b < a)
+                {
+                    FileLogger.Diag("block", "块参数非法，终止：索引[" + fa + "," + fb + "] 帧[" + a + "," + b + "]");
+                    return BlockOutcome.Abort;
+                }
+                psi = new ProcessStartInfo
                 {
                     FileName = _p.ExePath,
                     Arguments = BuildArguments(fa, fb),
                     UseShellExecute = false
                 };
                 try { psi.WorkingDirectory = Path.GetDirectoryName(_p.ExePath); } catch { }
+
+                // 启动前把"将要执行什么"完整落盘：排查"第二次没开始渲染"时，这是最关键的一条
+                FileLogger.Diag("block", "准备启动 块[" + a + "," + b + "]  exe=" + psi.FileName
+                    + "  exe存在=" + File.Exists(psi.FileName)
+                    + "  工作目录=" + psi.WorkingDirectory
+                    + "  参数=" + psi.Arguments
+                    + "  工程存在=" + File.Exists(_currentTask.SceneFile));
+
                 try
                 {
                     string outDir = Path.GetDirectoryName(FrameScanner.FramePath(_currentTask.OutputTemplate, a));
                     if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    FileLogger.Exception("block", ex);
+                }
 
                 process = Process.Start(psi);
                 LogInfo(Localizer.Tf("log.fr.blockStart", "启动渲染 块[{0},{1}] PID {2}  参数: {3}", a, b, process.Id, psi.Arguments));
@@ -362,6 +394,15 @@ namespace RenderServerGui.Services
                     bool quiet = scan.LatestWriteUtc > DateTime.MinValue &&
                                  (DateTime.UtcNow - scan.LatestWriteUtc).TotalSeconds >= _p.CooldownSeconds;
 
+                    // 每轮轮询都落一条状态快照：进程是否还活着、产物有没有在长、距上次写入多久
+                    FileLogger.Diag("poll", "块[" + a + "," + b + "] 轮询：已写=" + written + "/" + blockLen
+                        + "  进程已退出=" + exited
+                        + (exited ? "  退出码=" + SafeExitCode(process) : "")
+                        + "  最新写入UTC=" + (scan.LatestWriteUtc > DateTime.MinValue ? scan.LatestWriteUtc.ToString("HH:mm:ss") : "无")
+                        + "  静默=" + quiet
+                        + "  已运行=" + ((DateTime.Now - startT).TotalSeconds).ToString("F0") + "s"
+                        + "  距上次进展=" + ((DateTime.Now - lastProgress).TotalSeconds).ToString("F0") + "s");
+
                     if (allWritten && exited)
                     {
                         LogInfo(Localizer.Tf("log.fr.doneExit", "块[{0},{1}] 渲染完成（退出码 {2}）。", a, b, SafeExitCode(process)));
@@ -383,6 +424,13 @@ namespace RenderServerGui.Services
                     bool noProgress = _currentTask.FrameTimeoutSeconds > 0 &&
                                       (DateTime.Now - lastProgress).TotalSeconds > _currentTask.FrameTimeoutSeconds;
                     bool crash = ProcessHealth.IsBugReportRecent(_p.ReportPath, crashWindow);
+
+                    FileLogger.Diag("poll", "块[" + a + "," + b + "] 判定：无进展超时=" + noProgress
+                        + "(阈值" + _currentTask.FrameTimeoutSeconds + "s)"
+                        + "  崩溃报告在时窗=" + crash
+                        + "  时窗=" + crashWindow.TotalSeconds.ToString("F0") + "s"
+                        + "  报告路径=" + _p.ReportPath
+                        + "  报告文件存在=" + File.Exists(_p.ReportPath));
 
                     bool unresponsive = false;
                     if (!exited)
@@ -423,6 +471,8 @@ namespace RenderServerGui.Services
                     if (badReason != null)
                     {
                         abnormal++;
+                        FileLogger.Diag("poll", "块[" + a + "," + b + "] 异常计数 " + abnormal + "/" + _p.MaxAbnormalCount
+                            + "  原因=" + badReason);
                         LogWarn(Localizer.Tf("log.fr.abnCount", "块[{0},{1}] {2}，异常计数 {3}/{4}。", a, b, badReason, abnormal, _p.MaxAbnormalCount));
                         if (abnormal >= _p.MaxAbnormalCount)
                         {
@@ -450,6 +500,12 @@ namespace RenderServerGui.Services
             }
             catch (Exception ex)
             {
+                // 启动/监控阶段抛异常是最需要留痕的路径（例如 exe 起不来、权限、参数错误）
+                FileLogger.Exception("block", ex);
+                FileLogger.Diag("block", "块[" + a + "," + b + "] 异常终止：exe=" + _p.ExePath
+                    + "  exe存在=" + File.Exists(_p.ExePath)
+                    + "  参数=" + (psi?.Arguments ?? "<未构造>")
+                    + "  进程已启动=" + (process != null));
                 LogError(Localizer.Tf("log.fr.launchErr", "启动/监控 块[{0},{1}] 出错: {2}", a, b, ex.Message));
                 try { if (process != null && !process.HasExited) KillTree(process); } catch { }
                 return BlockOutcome.Abort;
@@ -557,7 +613,10 @@ namespace RenderServerGui.Services
         {
             Process[] leftovers;
             try { leftovers = Process.GetProcessesByName(_p.ProcessName); }
-            catch { return true; }
+            catch (Exception ex) { FileLogger.Exception("preexist", ex); return true; }
+
+            FileLogger.Diag("preexist", "残留进程检测：进程名=" + _p.ProcessName
+                + "  命中=" + (leftovers == null ? 0 : leftovers.Length));
 
             if (leftovers == null || leftovers.Length == 0) return true;
 
@@ -568,11 +627,13 @@ namespace RenderServerGui.Services
 
             if (choice == PreexistingChoice.Abort)
             {
+                FileLogger.Diag("preexist", "用户选择停止调度（不动已有进程），数量=" + count);
                 LogWarn(Localizer.Tf("log.fr.preexistStop", "检测到 {0} 个 {1} 进程在运行；按选择停止调度，未启动、也不动这些进程。", count, _p.ProcessName));
                 foreach (var p in leftovers) { try { p.Dispose(); } catch { } }
                 return false;
             }
 
+            FileLogger.Diag("preexist", "用户选择清理残留后启动，数量=" + count);
             LogWarn(Localizer.Tf("log.fr.preexistKill", "检测到 {0} 个残留 {1} 进程，正在结束…", count, _p.ProcessName));
             foreach (var p in leftovers)
             {

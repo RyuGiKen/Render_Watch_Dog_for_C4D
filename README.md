@@ -60,6 +60,12 @@ A Cinema 4D watchdog + multi-task per-frame/chunk render scheduler (Windows desk
 - **路径自动定位** / Path auto-detection  
   主程序/异常记录路径为空或失效时，按「.c4d 文件关联 → 注册表卸载项 → Program Files 通配」只读探测（不需管理员）自动填充；异常记录按 exe 版本年份在 `%APPDATA%\Maxon` 匹配对应目录。探测不到则留空由用户浏览选择，绝不猜错路径。  
   When the executable / crash-report path is empty or invalid, it is auto-detected read-only via .c4d file association → uninstall registry → Program Files glob (no admin); the report path is matched under %APPDATA%\Maxon by the exe's version year. If not found it stays blank for manual browse — never a guessed path.
+- **路径版本联动** / Version-linked paths  
+  主程序版本变化（如 2026 卸载、装上 2027）时，进程名、异常记录、Team Render 缓存路径整组按新版本重建，不再只换 exe、其余仍指向旧版本目录；启动时巡检三个模式，切换过去才发现路径已失效。  
+  When the executable version changes (e.g. 2026 uninstalled, 2027 installed), the process name, crash-report and Team Render cache paths are rebuilt as a group for the new version — no more "new exe but paths still on the old version"; all three modes are checked at startup.
+- **落盘日志** / File logging  
+  每次启动新建一份日志（`logs/render_<时间戳>.log`），界面日志被裁剪也不丢；单份超 20MB 自动轮转，历史最多保留 9 份更旧的自动清理。除常规日志外另有只进文件的诊断埋点（配置加载、路径探测、每次进程启动、每轮轮询状态、块结果与熔断判定、异常堆栈），用于事后排查渲染中断。  
+  A new log file is created on every launch (`logs/render_<timestamp>.log`); entries survive UI trimming. Each file rotates past 20MB and at most 9 files are kept. Besides regular logs, file-only diagnostic markers record config load, path detection, every process launch, every polling round, block outcomes and circuit-breaker decisions, plus exception stack traces — for post-mortem troubleshooting.
 
 ## 多语言 / Localization
 
@@ -119,6 +125,7 @@ Render Server GUI/
 │  ├─ FrameStateMap.cs         任务级帧状态表 / per-task frame state table
 │  ├─ C4dPathLocator.cs        主程序与异常记录路径自动定位 / exe & bug-report path auto-detection
 │  ├─ C4dRenderSettingsReader.cs 读取 .c4d 二进制渲染设置（输出/帧范围，内存映射/7GB）/ read render settings from .c4d binary
+│  ├─ FileLogger.cs            落盘日志与诊断埋点 / file logging & diagnostics
 │  ├─ FrameSpec.cs             帧串解析与连续段拆分 / frame-list parsing & arithmetic-run split
 │  ├─ ProcessHealth.cs         健康信号 / health signals
 │  ├─ KeepAwake.cs             渲染时阻止系统睡眠 / prevent sleep during render

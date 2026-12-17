@@ -336,7 +336,12 @@ namespace RenderServerGui.UI
 
         private void LoadConfigIntoUi()
         {
+            FileLogger.Diag("config", "开始加载配置，路径=" + AppConfig.SettingsFilePath
+                + "  存在=" + File.Exists(AppConfig.SettingsFilePath));
             _cfg = AppConfig.Load();
+            FileLogger.Diag("config", "配置加载完成：模式=" + _cfg.Mode + "  语言=" + _cfg.Language
+                + "  任务数=" + (_cfg.SharedTasks?.Count ?? 0));
+            RefreshAllProfilesPaths();   // 启动时统一校正三套路径的版本漂移（旧版卸载后整组跟着换）
             chkKeepAwake.Checked = !_cfg.DisableKeepAwake;
             cmbMode.SelectedIndex = ModeToIndex(_cfg.Mode);
             ApplyModeToUi(_cfg.Mode);
@@ -351,30 +356,138 @@ namespace RenderServerGui.UI
         }
 
         /// <summary>
-        /// 主程序/异常记录路径为空或失效时自动探测填充（只读、不需管理员）。
-        /// 只补空/坏值，不覆盖用户手填的有效路径；探测不到保持空，由"…"浏览手动选择。
+        /// 主程序/异常记录/缓存路径的自动探测与版本联动（只读、不需管理员）。
+        /// ① 主程序为空/失效 → 重新定位；一旦确认主程序版本发生变化，把该模式的
+        ///    进程名、异常记录、缓存路径整组按新版本重建（用户手填但已随旧版失效的值也要跟着换）。
+        /// ② 主程序没变时，仅对仍为空/失效的单项做兜底补齐，不覆盖有效值。
+        /// ③ 探测不到保持空，由"…"浏览手动选择，绝不猜错路径。
         /// </summary>
         private void EnsurePathsAuto(RenderMode mode, ModeProfile p)
         {
             if (p == null) return;
+
+            FileLogger.Diag("paths", "[" + mode + "] 路径检查：exe=" + p.ExePath
+                + "  exe存在=" + (!string.IsNullOrWhiteSpace(p.ExePath) && File.Exists(p.ExePath))
+                + "  report=" + p.ReportPath
+                + "  cache=" + p.CachePath);
+
+            // 主程序：为空或指向已不存在的文件（旧版本被卸载）才重新定位
             if (string.IsNullOrWhiteSpace(p.ExePath) || !File.Exists(p.ExePath))
             {
                 string exe = C4dPathLocator.FindExePath(mode);
+                FileLogger.Diag("paths", "[" + mode + "] 主程序失效，探测结果=" + (exe ?? "<未找到>"));
                 if (exe != null)
                 {
+                    // 只有"旧路径非空且与新路径不同"才算版本切换（真的换了版本）；
+                    // 旧路径为空只是首次定位，此时不整组重建，避免覆盖用户手填的有效路径。
+                    bool versionChanged = !string.IsNullOrWhiteSpace(p.ExePath)
+                        && !string.Equals(p.ExePath, exe, StringComparison.OrdinalIgnoreCase);
+                    FileLogger.Diag("paths", "[" + mode + "] 判定版本变化=" + versionChanged
+                        + "  旧=" + p.ExePath + "  新=" + exe);
                     p.ExePath = exe;
-                    if (string.IsNullOrWhiteSpace(p.ProcessName))
-                        p.ProcessName = Path.GetFileNameWithoutExtension(exe);
                     AppendLog(new LogEntry(LogLevel.Info, Localizer.Tf("log.fr.autoDetectExe", "已自动定位主程序：{0}", exe)));
+                    if (versionChanged)
+                    {
+                        // 版本切换：整组路径一起重建，避免"exe 是新版、报告和缓存还是旧版"
+                        RelinkPathsToExe(mode, p, exe);
+                    }
                 }
             }
-            if (string.IsNullOrWhiteSpace(p.ReportPath) || !Directory.Exists(Path.GetDirectoryName(p.ReportPath)))
+
+            // 进程名：主程序已定位却仍为空时，按 exe 文件名补齐
+            if (string.IsNullOrWhiteSpace(p.ProcessName) && !string.IsNullOrWhiteSpace(p.ExePath))
+                p.ProcessName = Path.GetFileNameWithoutExtension(p.ExePath);
+
+            // 异常记录：为空或其目录不存在才补齐。按命名规则推导的预期路径即使 _bugreports
+            // 目录尚未生成（新装未崩溃过）也算有效，不因目录缺失被反复覆盖或重复记日志。
+            // 优先用"锚定在 p.ExePath 上"的预期路径——FindBugReportPath 锚定的是最高年份的安装目录，
+            // 多版本共存时可能指向与当前 exe 不同的版本。
+            C4dPathLocator.TryGetExpectedPaths(mode, p.ExePath, out _, out string expected, out _);
+            bool alreadyExpected = !string.IsNullOrWhiteSpace(expected) &&
+                                   string.Equals(p.ReportPath, expected, StringComparison.OrdinalIgnoreCase);
+            if (!alreadyExpected &&
+                (string.IsNullOrWhiteSpace(p.ReportPath) || !Directory.Exists(Path.GetDirectoryName(p.ReportPath))))
             {
-                string rep = C4dPathLocator.FindBugReportPath(mode);
+                string rep = expected ?? C4dPathLocator.FindBugReportPath(mode);
+                FileLogger.Diag("paths", "[" + mode + "] 异常记录需补齐：现值=" + p.ReportPath
+                    + "  目录存在=" + (!string.IsNullOrWhiteSpace(p.ReportPath) && Directory.Exists(Path.GetDirectoryName(p.ReportPath)))
+                    + "  探测结果=" + (rep ?? "<未找到>")
+                    + "  预期路径=" + (expected ?? "<无>"));
                 if (rep != null)
                 {
                     p.ReportPath = rep;
                     AppendLog(new LogEntry(LogLevel.Info, Localizer.Tf("log.fr.autoDetectReport", "已自动定位异常记录：{0}", rep)));
+                }
+            }
+
+            FileLogger.Diag("paths", "[" + mode + "] 路径最终值：exe=" + p.ExePath
+                + "  proc=" + p.ProcessName + "  report=" + p.ReportPath + "  cache=" + p.CachePath);
+        }
+
+        /// <summary>
+        /// 主程序版本变化时，按新 exe 的年份 + %APPDATA%\Maxon 里的版本哈希，
+        /// 把进程名、异常记录、Team Render 缓存路径整组重建为预期路径（不要求目标目录已存在）。
+        /// 哈希推导不出来时只更新进程名，其余保持原值交回兜底逻辑，绝不猜错路径。
+        /// </summary>
+        private void RelinkPathsToExe(RenderMode mode, ModeProfile p, string exe)
+        {
+            if (C4dPathLocator.TryGetExpectedPaths(mode, exe,
+                out string proc, out string report, out string cache))
+            {
+                FileLogger.Diag("paths", "[" + mode + "] 联动重建前：proc=" + p.ProcessName
+                    + "  report=" + p.ReportPath + "  cache=" + p.CachePath);
+                p.ProcessName = proc;
+                p.ReportPath = report;
+                if (mode == RenderMode.TeamRender && !string.IsNullOrWhiteSpace(cache))
+                    p.CachePath = cache;
+                FileLogger.Diag("paths", "[" + mode + "] 联动重建后：proc=" + p.ProcessName
+                    + "  report=" + p.ReportPath + "  cache=" + p.CachePath);
+                AppendLog(new LogEntry(LogLevel.Info,
+                    Localizer.Tf("log.fr.pathRelink", "主程序版本已变更，进程名/异常记录/缓存路径已一并更新。")));
+            }
+            else
+            {
+                FileLogger.Diag("paths", "[" + mode + "] 联动重建失败（哈希/年份推导不出），仅更新进程名，exe=" + exe);
+                p.ProcessName = Path.GetFileNameWithoutExtension(exe);
+            }
+        }
+
+        /// <summary>
+        /// 启动时遍历三种模式做一次版本漂移检测：若某模式保存的主程序路径指向已卸载的旧版本，
+        /// 或异常记录路径的年份与主程序不一致，则按新版本整组重建。避免只有当前可见模式被刷新、
+        /// 其它两个模式仍停留在旧版本路径（切换过去才渲染失败）。
+        /// </summary>
+        private void RefreshAllProfilesPaths()
+        {
+            foreach (RenderMode m in new[] { RenderMode.TeamRender, RenderMode.Cinema4D, RenderMode.Commandline })
+            {
+                ModeProfile p = _cfg.ProfileOf(m);
+                if (p == null) continue;
+
+                int exeYear = C4dPathLocator.ExeYear(p.ExePath);
+                int reportYear = C4dPathLocator.VersionYearOf(p.ReportPath);
+                int cacheYear = C4dPathLocator.VersionYearOf(p.CachePath);
+
+                // exe 缺失或为空都算"需要处理"：空的走探测补齐，失效的走重新定位
+                bool exeMissing = string.IsNullOrWhiteSpace(p.ExePath) || !File.Exists(p.ExePath);
+                bool reportDrift = reportYear > 0 && exeYear > 0 && reportYear != exeYear;
+                bool cacheDrift = m == RenderMode.TeamRender && cacheYear > 0 && exeYear > 0 && cacheYear != exeYear;
+
+                FileLogger.Diag("paths", "[启动巡检 " + m + "] exe缺失=" + exeMissing
+                    + "  exe年份=" + exeYear + "  report年份=" + reportYear + "  cache年份=" + cacheYear
+                    + "  report漂移=" + reportDrift + "  cache漂移=" + cacheDrift);
+
+                if (!exeMissing && !reportDrift && !cacheDrift) continue;
+
+                // 复用同一套重定位 + 联动逻辑：失效的 exe 会被重新定位并触发整组重建；
+                // exe 仍有效但报告/缓存年份漂移时，直接按 exe 重建整组。
+                if (exeMissing)
+                {
+                    EnsurePathsAuto(m, p);
+                }
+                else
+                {
+                    RelinkPathsToExe(m, p, p.ExePath);
                 }
             }
         }
@@ -681,14 +794,19 @@ namespace RenderServerGui.UI
             CommitAll();
 
             ModeProfile p = _cfg.ProfileOf(_cfg.Mode);
+            FileLogger.Diag("start", "点击启动：模式=" + _cfg.Mode
+                + "  exe=" + p?.ExePath + "  proc=" + p?.ProcessName + "  report=" + p?.ReportPath);
+
             if (!ValidateProfile(p, out string err))
             {
+                FileLogger.Diag("start", "参数校验未通过：" + err);
                 AppendLog(new LogEntry(LogLevel.Error, Localizer.T("msg.badPrefix", "参数校验未通过：") + err));
                 MessageBox.Show(err, Localizer.T("msg.cantStartTitle", "无法启动"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            _cfg.Save(out _);
+            bool saved = _cfg.Save(out string saveErr);
+            FileLogger.Diag("start", "配置落盘：" + (saved ? "成功" : "失败 " + saveErr));
 
             _controller = IsFrameMode(_cfg.Mode)
                 ? (IRenderController)new FrameRenderController()
@@ -700,7 +818,16 @@ namespace RenderServerGui.UI
             _controller.FrameProgressChanged += OnControllerProgress;
 
             SetRunningUi(true);
-            _controller.Start(p);
+            try
+            {
+                _controller.Start(p);
+                FileLogger.Diag("start", "控制器已启动：" + _controller.GetType().Name);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Exception("start", ex);
+                throw;
+            }
         }
 
         /// <summary>首次启动前发现同名进程：在 UI 线程弹窗询问。</summary>
@@ -721,6 +848,7 @@ namespace RenderServerGui.UI
 
         private void StopCurrent()
         {
+            FileLogger.Diag("stop", "点击停止：控制器运行中=" + (_controller != null && _controller.IsRunning));
             if (_controller != null && _controller.IsRunning)
                 _controller.Stop();
         }
@@ -801,6 +929,9 @@ namespace RenderServerGui.UI
 
         private void AppendLog(LogEntry entry)
         {
+            // 先落盘再上界面：界面可能被裁剪（TrimLog）或因异常未能刷新，文件日志是排查依据
+            FileLogger.Write(entry.Level, entry.Message);
+
             Color color = entry.Level == LogLevel.Error ? Color.Firebrick
                         : entry.Level == LogLevel.Warn ? Color.DarkOrange
                         : Color.Black;
