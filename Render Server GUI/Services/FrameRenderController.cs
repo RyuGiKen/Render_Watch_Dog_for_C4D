@@ -7,12 +7,12 @@ using RenderServerGui.Models;
 
 namespace RenderServerGui.Services
 {
-    /// <summary>首次启动前发现同名渲染进程已在运行时的处理选择。</summary>
+    /// <summary>发现非本工具启动的同名渲染进程时的处理选择。</summary>
     public enum PreexistingChoice
     {
         /// <summary>停止本次调度，不动已有进程。</summary>
         Abort,
-        /// <summary>杀掉残留进程树后再开始新渲染。</summary>
+        /// <summary>杀掉这些进程树后再继续渲染。</summary>
         KillAndStart
     }
 
@@ -100,7 +100,11 @@ namespace RenderServerGui.Services
         /// <summary>进度更新时触发。</summary>
         public event EventHandler<FrameProgressInfo> FrameProgressChanged;
 
-        /// <summary>首次启动前若发现同名渲染进程已在运行，回调 UI 询问如何处理（返回决策）。为 null 时按"停止队列"保守处理。</summary>
+        /// <summary>
+        /// 发现非本工具启动的同名进程时回调 UI 询问（传入数量）。返回 Abort=停止队列 /
+        /// KillAndStart=照杀并继续。UI 层应带 10 分钟倒计时，超时默认 KillAndStart；
+        /// 为 null 时按"无回应"处理直接照杀（C4D 单例限制，不杀就无法渲染）。
+        /// </summary>
         public Func<int, PreexistingChoice> PreexistingHandler { get; set; }
 
         /// <summary>
@@ -108,6 +112,14 @@ namespace RenderServerGui.Services
         /// 只对本模式生效；Commandline.exe 无界面、天生无窗口，一律不做窗口检测。
         /// </summary>
         public bool GuiMode { get; set; } = true;
+
+        /// <summary>
+        /// 本控制器启动过的渲染进程：PID → 启动时刻。单例清扫靠它区分"自己人/外人"。
+        /// 必须连启动时刻一起记——PID 会被系统复用，只认 PID 会把用户后来开的同名
+        /// 进程误判成我们的残留而误杀。进程退出后由清扫侧移出字典。
+        /// </summary>
+        private readonly Dictionary<int, DateTime> _launchedPids = new Dictionary<int, DateTime>();
+        private readonly object _pidLock = new object();
 
         /// <summary>启动分块调度：打印参数概览并拉起后台线程。</summary>
         public void Start(ModeProfile profile)
@@ -162,8 +174,8 @@ namespace RenderServerGui.Services
             var tasks = _p.Tasks;
             int taskCount = tasks.Count;
 
-            // 首次启动前：若已有同名渲染进程在跑，弹窗让用户决定"停止队列"或"杀残留再启动"
-            if (!HandlePreexisting())
+            // 队列启动前：C4D 单例限制，确保无其他实例（非本工具的会弹窗询问，10 分钟超时默认照杀）
+            if (!SweepAllLeftovers())
             {
                 LogWarn(Localizer.T("log.fr.userStop", "用户选择停止，未启动渲染。"));
                 Finish(RunnerStatus.Stopped);
@@ -382,10 +394,22 @@ namespace RenderServerGui.Services
                     FileLogger.Exception("block", ex);
                 }
 
-                // 块启动前清残留：上一块强杀后偶有实例没退干净，会被新实例的单实例机制吞掉
-                SweepLeftovers();
+                // 块启动前单例清扫：C4D 不能开多份，必须先保证无其他实例。
+                // 本工具遗留的直接清；非本工具的弹窗询问（10 分钟超时默认照杀）。
+                if (!SweepAllLeftovers())
+                {
+                    FileLogger.Diag("block", "块启动前清扫时用户选择停止队列，不启动本块");
+                    return BlockOutcome.Abort;
+                }
 
                 process = Process.Start(psi);
+                if (process != null)
+                {
+                    // 记入"本工具启动"名单（PID+启动时刻），清扫靠它区分自己人/外人
+                    DateTime t0;
+                    try { t0 = process.StartTime; } catch { t0 = DateTime.Now; }
+                    lock (_pidLock) _launchedPids[process.Id] = t0;
+                }
                 LogInfo(Localizer.Tf("log.fr.blockStart", "启动渲染 块[{0},{1}] PID {2}  参数: {3}", a, b, process.Id, psi.Arguments));
 
                 var startT = DateTime.Now;
@@ -641,65 +665,97 @@ namespace RenderServerGui.Services
             if (pid > 0) RunTaskKill($"/F /T /PID {pid}");
         }
 
-        /// <summary>首次启动前检测同名残留进程：无→继续；有→按 UI 决策"杀干净继续"或"停止不启动"。</summary>
-        private bool HandlePreexisting()
-        {
-            Process[] leftovers;
-            try { leftovers = Process.GetProcessesByName(_p.ProcessName); }
-            catch (Exception ex) { FileLogger.Exception("preexist", ex); return true; }
-
-            FileLogger.Diag("preexist", "残留进程检测：进程名=" + _p.ProcessName
-                + "  命中=" + (leftovers == null ? 0 : leftovers.Length));
-
-            if (leftovers == null || leftovers.Length == 0) return true;
-
-            int count = leftovers.Length;
-            PreexistingChoice choice = PreexistingHandler != null
-                ? PreexistingHandler(count)
-                : PreexistingChoice.Abort;
-
-            if (choice == PreexistingChoice.Abort)
-            {
-                FileLogger.Diag("preexist", "用户选择停止调度（不动已有进程），数量=" + count);
-                LogWarn(Localizer.Tf("log.fr.preexistStop", "检测到 {0} 个 {1} 进程在运行；按选择停止调度，未启动、也不动这些进程。", count, _p.ProcessName));
-                foreach (var p in leftovers) { try { p.Dispose(); } catch { } }
-                return false;
-            }
-
-            FileLogger.Diag("preexist", "用户选择清理残留后启动，数量=" + count);
-            LogWarn(Localizer.Tf("log.fr.preexistKill", "检测到 {0} 个残留 {1} 进程，正在结束…", count, _p.ProcessName));
-            foreach (var p in leftovers)
-            {
-                try { KillTree(p); }
-                finally { try { p.Dispose(); } catch { } }
-            }
-            SleepIdle(PreexistingKillSeconds); // 稍候确保句柄释放
-            LogInfo(Localizer.T("log.fr.preexistCleared", "残留进程已清理，开始渲染。"));
-            return true;
-        }
-
         /// <summary>
-        /// 块间残留清扫：启动下一个渲染进程前，静默结束同名残留进程（不弹窗——队列启动时
-        /// 已征得清退同意，这里只清"我们自己上一块强杀后没退干净"的残留，避免新实例被
-        /// 单实例机制吞掉。命中才等待，无残留零开销。
+        /// 单例清扫（队列启动前 + 每块启动前都调）：C4D 有单例限制、开不了多份，必须先确保
+        /// 没有其他实例才能起下一个。分两类处理——
+        ///   · 本工具启动过的（_launchedPids）：直接清，不询问；
+        ///   · 非本工具启动的：弹窗询问「照杀 / 停止队列」，UI 层 10 分钟无操作默认照杀。
+        /// 返回 false = 用户选择停止队列（本块/整场都不启动）。
+        /// PID 被系统复用时按进程名校验兜底，名字不符视为已退出并移出名单。
         /// </summary>
-        private void SweepLeftovers()
+        private bool SweepAllLeftovers()
         {
-            Process[] leftovers;
-            try { leftovers = Process.GetProcessesByName(_p.ProcessName); }
-            catch (Exception ex) { FileLogger.Exception("sweep", ex); return; }
+            Process[] all;
+            try { all = Process.GetProcessesByName(_p.ProcessName); }
+            catch (Exception ex) { FileLogger.Exception("sweep", ex); return true; }
 
-            if (leftovers == null || leftovers.Length == 0) return;
+            if (all == null || all.Length == 0) return true;
 
-            int count = leftovers.Length;
-            FileLogger.Diag("sweep", "块启动前残留清扫：进程名=" + _p.ProcessName + "  命中=" + count);
-            LogWarn(Localizer.Tf("log.fr.sweepLeft", "启动前发现 {0} 个残留 {1} 进程，正在清理…", count, _p.ProcessName));
-            foreach (var p in leftovers)
+            var owned = new List<Process>();
+            var foreign = new List<Process>();
+            var stale = new List<int>();
+            lock (_pidLock)
             {
-                try { KillTree(p); }
-                finally { try { p.Dispose(); } catch { } }
+                foreach (var p in all)
+                {
+                    bool mine = false;
+                    if (_launchedPids.TryGetValue(p.Id, out DateTime t0))
+                    {
+                        // PID 可能被系统复用：启动时刻仍吻合才认定是我们的
+                        try { mine = (p.StartTime - t0).Duration() < TimeSpan.FromSeconds(5); }
+                        catch { mine = false; }
+                    }
+                    if (mine) owned.Add(p); else foreign.Add(p);
+                }
+                // 顺手清掉已不存在的 PID，避免字典无限增长
+                foreach (var kv in _launchedPids)
+                {
+                    bool stillThere = false;
+                    foreach (var p in all) if (p.Id == kv.Key) { stillThere = true; break; }
+                    if (!stillThere) stale.Add(kv.Key);
+                }
+                foreach (int pid in stale) _launchedPids.Remove(pid);
             }
-            SleepIdle(PreexistingKillSeconds);
+
+            FileLogger.Diag("sweep", "单例清扫：同名进程=" + all.Length
+                + "  本工具=" + owned.Count + "  非本工具=" + foreign.Count);
+
+            // 1) 非本工具的先问用户；10 分钟无回应（含无 UI 回调）默认照杀
+            if (foreign.Count > 0)
+            {
+                LogWarn(Localizer.Tf("log.fr.foreignFound",
+                    "发现 {0} 个非本工具启动的 {1} 进程，弹窗询问（10 分钟超时默认照杀）。",
+                    foreign.Count, _p.ProcessName));
+                PreexistingChoice choice = PreexistingHandler != null
+                    ? PreexistingHandler(foreign.Count)
+                    : PreexistingChoice.KillAndStart; // 无 UI 回调视同无回应 → 照杀
+
+                if (choice == PreexistingChoice.Abort)
+                {
+                    FileLogger.Diag("sweep", "用户选择停止队列，未动非本工具进程，数量=" + foreign.Count);
+                    LogWarn(Localizer.Tf("log.fr.foreignAbort",
+                        "用户选择停止队列，未动 {0} 个非本工具进程。", foreign.Count));
+                    foreach (var p in foreign) { try { p.Dispose(); } catch { } }
+                    foreach (var p in owned) { try { p.Dispose(); } catch { } }
+                    return false;
+                }
+
+                FileLogger.Diag("sweep", "按用户选择（或超时默认）结束非本工具进程，数量=" + foreign.Count);
+                LogWarn(Localizer.Tf("log.fr.foreignKill",
+                    "结束 {0} 个非本工具的 {1} 进程，继续队列。", foreign.Count, _p.ProcessName));
+                foreach (var p in foreign)
+                {
+                    try { KillTree(p); }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+
+            // 2) 本工具遗留的直接清
+            if (owned.Count > 0)
+            {
+                FileLogger.Diag("sweep", "清理本工具遗留 PID：" + string.Join(",", owned.ConvertAll(x => x.Id.ToString())));
+                LogWarn(Localizer.Tf("log.fr.sweepOwn",
+                    "清理 {0} 个本工具遗留的 {1} 进程。", owned.Count, _p.ProcessName));
+                foreach (var p in owned)
+                {
+                    try { KillTree(p); }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+
+            if (owned.Count > 0 || foreign.Count > 0)
+                SleepIdle(PreexistingKillSeconds); // 稍候确保句柄释放
+            return true;
         }
 
         /// <summary>调用 taskkill 执行参数（.NET Framework 无进程树 Kill 的兜底）。</summary>

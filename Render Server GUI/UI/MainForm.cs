@@ -834,20 +834,89 @@ namespace RenderServerGui.UI
             }
         }
 
-        /// <summary>首次启动前发现同名进程：在 UI 线程弹窗询问。</summary>
-        private PreexistingChoice AskPreexisting(int count)
+        /// <summary>
+        /// 发现非本工具启动的同名进程：UI 线程弹窗询问「照杀 / 停止队列」，
+        /// 带 10 分钟倒计时，到点无操作默认照杀（C4D 单例限制，不杀就无法继续渲染）。
+        /// </summary>
+        private PreexistingChoice AskPreexisting(int foreignCount)
         {
             if (InvokeRequired)
-                return (PreexistingChoice)Invoke(new Func<int, PreexistingChoice>(AskPreexisting), count);
+                return (PreexistingChoice)Invoke(new Func<int, PreexistingChoice>(AskPreexisting), foreignCount);
 
             string name = _cfg.ProfileOf(_cfg.Mode)?.ProcessName ?? "渲染";
-            string body = Localizer.Tf("dlg.preexistBody",
-                "检测到已有 {0} 个「{1}」进程在运行。\n\n选\"是\"＝结束这些残留进程后再开始队列；\n选\"否\"＝停止本次调度（不启动、也不动这些进程）。",
-                count, name);
-            var r = MessageBox.Show(this, body,
-                Localizer.T("dlg.preexistTitle", "已存在渲染进程"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            return r == DialogResult.Yes ? PreexistingChoice.KillAndStart : PreexistingChoice.Abort;
+            const int timeoutSec = 600; // 10 分钟
+
+            using (var dlg = new Form())
+            {
+                dlg.Text = Localizer.T("dlg.foreignTitle", "发现非本工具启动的渲染进程");
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ClientSize = new Size(460, 200);
+                dlg.ShowInTaskbar = false;
+
+                var lbl = new Label
+                {
+                    AutoSize = false,
+                    Bounds = new Rectangle(16, 16, 428, 110),
+                    Text = Localizer.Tf("dlg.foreignBody",
+                        "检测到 {0} 个非本工具启动的「{1}」进程。\n\nC4D 有单例限制，必须先结束它们才能继续渲染。\n\n点「照杀」＝结束这些进程并继续队列；\n点「停止队列」＝停止调度，不动这些进程。",
+                        foreignCount, name)
+                };
+                var lblCountdown = new Label
+                {
+                    AutoSize = false,
+                    Bounds = new Rectangle(16, 130, 428, 22),
+                    ForeColor = Color.DarkOrange,
+                    Text = Localizer.Tf("dlg.foreignTimeout", "{0} 秒后若无操作，将自动照杀。", timeoutSec)
+                };
+                var btnKill = new Button
+                {
+                    Text = Localizer.T("dlg.foreignKill", "照杀"),
+                    Bounds = new Rectangle(244, 160, 96, 28),
+                    DialogResult = DialogResult.Yes
+                };
+                var btnAbort = new Button
+                {
+                    Text = Localizer.T("dlg.foreignAbort", "停止队列"),
+                    Bounds = new Rectangle(348, 160, 96, 28),
+                    DialogResult = DialogResult.No
+                };
+                dlg.Controls.Add(lbl);
+                dlg.Controls.Add(lblCountdown);
+                dlg.Controls.Add(btnKill);
+                dlg.Controls.Add(btnAbort);
+                dlg.AcceptButton = btnKill;
+                dlg.CancelButton = btnAbort;
+
+                int left = timeoutSec;
+                using (var timer = new System.Windows.Forms.Timer { Interval = 1000 })
+                {
+                    timer.Tick += (s, e) =>
+                    {
+                        left--;
+                        if (left <= 0)
+                        {
+                            timer.Stop();
+                            FileLogger.Diag("ui", "非本工具进程询问超时（10 分钟无操作），自动照杀");
+                            dlg.DialogResult = DialogResult.Yes;
+                            dlg.Close();
+                        }
+                        else
+                        {
+                            lblCountdown.Text = Localizer.Tf("dlg.foreignTimeout", "{0} 秒后若无操作，将自动照杀。", left);
+                        }
+                    };
+                    timer.Start();
+                    var r = dlg.ShowDialog(this);
+                    timer.Stop();
+
+                    // Esc / 关窗会得到 Cancel，按"停止队列"处理（保守不动别人进程）
+                    if (r == DialogResult.Yes) return PreexistingChoice.KillAndStart;
+                    return PreexistingChoice.Abort;
+                }
+            }
         }
 
         private void StopCurrent()

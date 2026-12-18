@@ -80,8 +80,11 @@ dlg.preDir=Output folder: {0}
 dlg.preNoMatchWarn=Files exist in the folder but none match the naming rule: the prefix/zero-padding/extension likely differ from the project's output name; adjust the template.
 dlg.preEmpty=(output folder is empty - normal for a fresh job)
 dlg.preCount={0} and {1} more file(s)
-dlg.preexistTitle=Render process already running
-dlg.preexistBody=Detected {0} running "{1}" process(es).\n\n"Yes" = kill them and start the queue;\n"No" = stop this run (do not start, leave them untouched).
+dlg.foreignTitle=Non-tool render process detected
+dlg.foreignBody=Detected {0} "{1}" process(es) not started by this tool.\n\nCinema 4D has a single-instance limit; they must be ended before rendering can continue.\n\n"Kill" = end them and continue the queue;\n"Stop queue" = stop the schedule, leave them untouched.
+dlg.foreignTimeout=Auto-kill in {0}s if no action.
+dlg.foreignKill=Kill
+dlg.foreignAbort=Stop queue
 log.fr.startCmd=Chunk render start: {0}  {1} task(s)
 log.fr.taskBrief=  {2} ({0}/{1})  chunk<={3}  timeout {4}
 log.fr.taskStart=═══ {0} ({1}/{2}) ═══
@@ -123,10 +126,10 @@ log.fr.frameRetry=Frame {0}: attempt {1}/{2} no progress; restarting chunk.
 log.fr.circuitBreak={0} consecutive chunks failed at their start with no progress; likely a global issue (missing asset / unbaked cache / license); skipping this task.
 log.fr.errStop=Schedule stopped due to error.
 log.fr.stopped=Schedule stopped.
-log.fr.preexistKill=Detected {0} leftover {1} process(es), terminating...
-log.fr.preexistStop=Detected {1}: {0} process(es) running; stopped the schedule by choice, nothing started or killed.
-log.fr.preexistCleared=Leftover processes cleared; starting render.
-log.fr.sweepLeft=Found {0} leftover {1} process(es) before start, clearing...
+log.fr.foreignFound=Found {0} non-tool {1} process(es); asking user (auto-kill after 10 min).
+log.fr.foreignAbort=User chose to stop the queue; {0} non-tool process(es) left untouched.
+log.fr.foreignKill=Ending {0} non-tool {1} process(es), continuing the queue.
+log.fr.sweepOwn=Clearing {0} leftover {1} process(es) started by this tool.
 log.fr.exception=Schedule terminated abnormally: {0}
 log.tr.monitor=Monitoring process: {0}
 log.tr.port=Port: {0}

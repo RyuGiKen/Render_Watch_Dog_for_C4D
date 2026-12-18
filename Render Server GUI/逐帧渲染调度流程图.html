@@ -109,7 +109,7 @@
     <div class="branch">
       <div class="row"><span class="edge e-sig">跳过已落定</span><span class="node">cursor 越过表中连续 <code>2</code> 的帧（续渲/重叠）</span></div>
       <div class="row"><span class="edge e-sig">取块</span><span class="node ok">a = 首个缺帧；hi = min(a+N-1, 末帧)；<b>从 a 向后扩，遇表中 2 或到 hi 即停</b> → 块 [a,b]。<b>块内不含任何已落定帧</b>，故 <code>-frame a b 1</code> 不会覆盖已有成品；零散缺帧时自动退化为单帧块</span></div>
-      <div class="row"><span class="edge e-cool">启动前空载冷却(按上次结果 <b>10</b>/30/60s；首次0) + <b>块间残留清扫</b>(静默清同名残留)</span><span class="node">启动进程 <code>-render "scene" -frame a b 1</code>（N=1 时 <code>-frame a</code>）</span><span class="edge e-sig">→</span><span class="node kill">进入【内层】观察</span></div>
+      <div class="row"><span class="edge e-cool">启动前空载冷却(按上次结果 <b>10</b>/30/60s；首次0) + <b>单例清扫</b>(本工具残留直接清；非本工具弹窗「照杀/停止队列」，10分钟超时默认照杀)</span><span class="node">启动进程 <code>-render "scene" -frame a b 1</code>（N=1 时 <code>-frame a</code>）</span><span class="edge e-sig">→</span><span class="node kill">进入【内层】观察</span></div>
       <div class="row"><span class="edge e-sig">内层返回</span><span class="node dec">结果？</span></div>
       <div class="branch">
         <div class="row"><span class="edge e-now">成功·我杀的</span><span class="node ok">整块置 2；cursor=b+1</span><span class="tag">下次冷却 1s</span></div>

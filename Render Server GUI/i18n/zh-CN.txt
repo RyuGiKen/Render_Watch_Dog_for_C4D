@@ -64,10 +64,10 @@ log.fr.frameRetry=帧 {0} 第 {1}/{2} 次尝试无进展，重启本块。
 log.fr.circuitBreak=连续 {0} 块都在起点即失败、毫无进展，疑似资产缺失/未烘缓存/授权等全局问题，跳过当前任务。
 log.fr.errStop=调度已因错误停止。
 log.fr.stopped=调度已停止。
-log.fr.preexistKill=检测到 {0} 个残留 {1} 进程，正在结束…
-log.fr.preexistStop=检测到 {0} 个 {1} 进程在运行；按选择停止调度，未启动、也不动这些进程。
-log.fr.preexistCleared=残留进程已清理，开始渲染。
-log.fr.sweepLeft=启动前发现 {0} 个残留 {1} 进程，正在清理…
+log.fr.foreignFound=发现 {0} 个非本工具启动的 {1} 进程，弹窗询问（10 分钟超时默认照杀）。
+log.fr.foreignAbort=用户选择停止队列，未动 {0} 个非本工具进程。
+log.fr.foreignKill=结束 {0} 个非本工具的 {1} 进程，继续队列。
+log.fr.sweepOwn=清理 {0} 个本工具遗留的 {1} 进程。
 log.fr.exception=调度异常终止: {0}
 ui.frameSpec=帧串
 msg.badFrameSpec=帧串无有效帧号。
@@ -88,11 +88,11 @@ dlg.preEndFrame=结束帧 {0} → {1}
 dlg.preNoMatchWarn=⚠ 目录里有文件，但没有匹配命名规则的帧号：多半前缀/补零位数/扩展名与工程内实际输出名不一致，请对照修正模板。
 dlg.preStartFrame=起始帧 {0} → {1}
 dlg.preWillCreate=（开始渲染时会自动创建，属正常情况）
-dlg.preexistBody=检测到已有 {0} 个「{1}」进程在运行。
-
-选\"是\"＝结束这些残留进程后再开始队列；
-选\"否\"＝停止本次调度（不启动、也不动这些进程）。
-dlg.preexistTitle=已存在渲染进程
+dlg.foreignTitle=发现非本工具启动的渲染进程
+dlg.foreignBody=检测到 {0} 个非本工具启动的「{1}」进程。\n\nC4D 有单例限制，必须先结束它们才能继续渲染。\n\n点「照杀」＝结束这些进程并继续队列；\n点「停止队列」＝停止调度，不动这些进程。
+dlg.foreignTimeout={0} 秒后若无操作，将自动照杀。
+dlg.foreignKill=照杀
+dlg.foreignAbort=停止队列
 dlg.previewTitle=输出文件预览 / 校验
 msg.badExe=主程序路径为空。
 msg.badNull=未选择模式。
