@@ -147,7 +147,9 @@ namespace RenderServerGui.Services
         private IntPtr _ctrMem = IntPtr.Zero;   // \GPU Adapter Memory(*)\Dedicated Usage（整卡已用）
         private bool _primed;                   // 是否已完成首次采集（PDH 速率型计数器需两次采集）
 
-        // DXGI 容量缓存：LUID → 专用显存字节；以及主卡 LUID（专用容量最大的物理卡）
+        // DXGI 容量缓存：LUID → 专用显存字节；以及主卡 LUID（专用容量最大的物理卡）。
+        // 静态共享：UI 采样线程与渲染工作线程可能各持一个探针实例，初始化加锁防并发重建。
+        private static readonly object _capLock = new object();
         private static Dictionary<long, ulong> _capByLuid;
         private static bool _capLoaded;
         private static long _primaryLuid;
@@ -387,46 +389,49 @@ namespace RenderServerGui.Services
         /// <summary>一次性加载全部显卡的专用显存容量（LUID → 字节），并确定主卡 LUID（专用容量最大的物理卡）。</summary>
         private static void LoadCapacitiesOnce()
         {
-            if (_capLoaded) return;
-            _capLoaded = true;
-            _capByLuid = new Dictionary<long, ulong>();
-            try
+            lock (_capLock)
             {
-                var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
-                IntPtr factoryPtr;
-                if (CreateDXGIFactory1(ref iid, out factoryPtr) != 0 || factoryPtr == IntPtr.Zero) return;
-                var factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(factoryPtr);
-                int descSize = Marshal.SizeOf(typeof(DxgiAdapterDesc1));
-                for (uint i = 0; ; i++)
+                if (_capLoaded) return;
+                _capLoaded = true;
+                _capByLuid = new Dictionary<long, ulong>();
+                try
                 {
-                    IntPtr ap;
-                    if (factory.EnumAdapters1(i, out ap) != 0 || ap == IntPtr.Zero) break;
-                    var adapter = (IDXGIAdapter1)Marshal.GetObjectForIUnknown(ap);
-                    IntPtr dp = Marshal.AllocHGlobal(descSize);
-                    try
+                    var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+                    IntPtr factoryPtr;
+                    if (CreateDXGIFactory1(ref iid, out factoryPtr) != 0 || factoryPtr == IntPtr.Zero) return;
+                    var factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(factoryPtr);
+                    int descSize = Marshal.SizeOf(typeof(DxgiAdapterDesc1));
+                    for (uint i = 0; ; i++)
                     {
-                        if (adapter.GetDesc1(dp) == 0)
+                        IntPtr ap;
+                        if (factory.EnumAdapters1(i, out ap) != 0 || ap == IntPtr.Zero) break;
+                        var adapter = (IDXGIAdapter1)Marshal.GetObjectForIUnknown(ap);
+                        IntPtr dp = Marshal.AllocHGlobal(descSize);
+                        try
                         {
-                            var d = (DxgiAdapterDesc1)Marshal.PtrToStructure(dp, typeof(DxgiAdapterDesc1));
-                            if (d.DedicatedVideoMemory > 0)
+                            if (adapter.GetDesc1(dp) == 0)
                             {
-                                _capByLuid[d.AdapterLuid] = d.DedicatedVideoMemory;
-                                // 仅作兜底主卡（PDH 实例一个都看不到时才用到）；正常路径由 ResolvePrimaryLuid 决定
-                                if (_primaryLuid == 0 || d.DedicatedVideoMemory > _capByLuid[_primaryLuid])
-                                    _primaryLuid = d.AdapterLuid;
+                                var d = (DxgiAdapterDesc1)Marshal.PtrToStructure(dp, typeof(DxgiAdapterDesc1));
+                                if (d.DedicatedVideoMemory > 0)
+                                {
+                                    _capByLuid[d.AdapterLuid] = d.DedicatedVideoMemory;
+                                    // 仅作兜底主卡（PDH 实例一个都看不到时才用到）；正常路径由 ResolvePrimaryLuid 决定
+                                    if (_primaryLuid == 0 || d.DedicatedVideoMemory > _capByLuid[_primaryLuid])
+                                        _primaryLuid = d.AdapterLuid;
+                                }
                             }
                         }
+                        finally { Marshal.FreeHGlobal(dp); }
+                        Marshal.ReleaseComObject(adapter);
+                        Marshal.Release(ap);
                     }
-                    finally { Marshal.FreeHGlobal(dp); }
-                    Marshal.ReleaseComObject(adapter);
-                    Marshal.Release(ap);
+                    Marshal.ReleaseComObject(factory);
+                    Marshal.Release(factoryPtr);
                 }
-                Marshal.ReleaseComObject(factory);
-                Marshal.Release(factoryPtr);
-            }
-            catch
-            {
-                // DXGI 不可用 → _capByLuid 为空、主卡 LUID=0，GPU/显存路返回 null
+                catch
+                {
+                    // DXGI 不可用 → _capByLuid 为空、主卡 LUID=0，GPU/显存路返回 null
+                }
             }
         }
 

@@ -79,6 +79,26 @@ namespace RenderServerGui.Services
         /// </summary>
         private const int NoWindowGraceSeconds = 90;
 
+        /// <summary>
+        /// 硬件判活阈值（%）：设备级 CPU/GPU/显存三路占用率都低于此值才算"未进入渲染状态"。
+        /// 实测三态基线（渲染机）：CPU 渲 87% / GPU 渲 GPU 76%+显存 70% / 空载≈0~20%，50% 落在中间。
+        /// </summary>
+        private const int NoRenderThresholdPercent = 50;
+        /// <summary>
+        /// 硬件判活的进程活性门槛：采样间隔内进程 CPU 时间增量折算到"单核占比"低于此值才可能判空挂。
+        /// 场景加载/建 BVH 期间进程在忙，但设备级占用在多线程机器上可能仍 &lt;50%（24 线程机上 4 线程加载=17%），
+        /// 靠这条把"慢加载"从空挂里摘出去；卡在弹窗/授权框时进程 CPU 时间几乎不动（&lt;0.1% 单核）。
+        /// </summary>
+        private const double NoRenderProcBusyCoreFraction = 0.01;
+        /// <summary>
+        /// 硬件判活的启动宽限期（秒）：进程启动后这段时间内不做硬件判活，覆盖建窗与场景加载。
+        /// 按约定必须大于 Max(帧间冷却, 检查间隔×2)，这里再补一个检查间隔余量（默认 60+30=90s，与无窗口宽限一致）。
+        /// </summary>
+        private static int NoRenderGraceSeconds(ModeProfile p)
+        {
+            return Math.Max(p.CooldownSeconds, p.FrameCheckIntervalSeconds * 2) + p.FrameCheckIntervalSeconds;
+        }
+
         /// <summary>后台调度线程。</summary>
         private Thread _worker;
         /// <summary>停止请求标志，令所有可中断等待尽快返回。</summary>
@@ -359,6 +379,7 @@ namespace RenderServerGui.Services
         {
             Process process = null;
             ProcessStartInfo psi = null;   // 提升到 try 外，便于异常时把实际启动参数落盘
+            HardwareProbe probe = null;    // 硬件探针（设备级）：块内判"未进入渲染状态"用，块结束随 process 一起释放
             // fa/fb 是帧列表索引；a/b 为对应绝对帧号，供命令行与日志使用
             int a = _frameMap.FrameAt(fa);
             int b = _frameMap.FrameAt(fb);
@@ -420,8 +441,13 @@ namespace RenderServerGui.Services
                 var lastProgress = startT;
                 var lastWriteUtc = DateTime.MinValue;   // 块内产物最近见到的写入时刻；mtime 前进 = 渲染在正常产出
                 DateTime? noProgressSince = null;       // 无进展超时首现时刻（下一轮复查仍超时才杀）
+                DateTime? noRenderSince = null;         // 硬件判"未进入渲染状态"首现时刻（下一轮复查仍成立才杀，同思路去抖）
+                TimeSpan prevProcCpu = TimeSpan.Zero;   // 上一轮进程累计 CPU 时间，差值=进程是否真在干活（挡慢加载误杀）
+                bool prevProcCpuValid = false;
                 bool loggedNoResp = false;
                 int blockLen = fb - fa + 1;
+
+                try { probe = new HardwareProbe(); } catch { probe = null; }   // 探针不可用时整段判据停用（维持旧模式）
 
                 while (true)
                 {
@@ -494,6 +520,74 @@ namespace RenderServerGui.Services
                         LogWarn(Localizer.Tf("log.fr.noWindow", "块[{0},{1}] 启动 {2}s 仍无渲染窗口且无产出，判未进入渲染状态，结束进程重试。", a, b, NoWindowGraceSeconds));
                         KillTree(process);
                         return BlockOutcome.FailedAbnormal;
+                    }
+
+                    // 硬件判活（设备级三路占用率）：过启动宽限期仍"三路都低"且块内无任何产物 = 空挂，未进入渲染状态。
+                    // 与 noWindow 互补——不看窗口：Commandline 模式可用；GUI 卡在授权框/弹窗（有窗口但没算图）也归它管。
+                    // 只在 written==0 时生效：块内一旦有产物本判据退场，中途卡死仍走既有无进展超时，
+                    // 渲染完成判定依旧按产物 + 原有冷却（不因结束而提前退出，本轮不改那条链路）。
+                    if (!exited && written == 0 && probe != null)
+                    {
+                        HardwareProbe.Sample hs = null;
+                        try { hs = probe.TakeSample(); }
+                        catch (Exception ex)
+                        {
+                            // 探针故障（PDH/DXGI 异常）只停用本判据、维持旧模式，
+                            // 绝不能让探针异常冒泡到 RunBlock 的 catch 把整场渲染 Abort 掉。
+                            FileLogger.Exception("probe", ex);
+                            try { probe.Dispose(); } catch { }
+                            probe = null;
+                            noRenderSince = null;
+                        }
+
+                        if (hs != null)
+                        {
+                            bool beyondGrace = (DateTime.Now - startT).TotalSeconds >= NoRenderGraceSeconds(_p);
+                            bool hwIdle = HardwareSaysIdle(hs, NoRenderThresholdPercent);
+
+                            // 进程活性：累计 CPU 时间增量折算单核占比，在忙（加载/渲染）就不判空挂。
+                            // 场景加载期设备级占用在多线程机器上可能仍 <50%，但进程在忙，杀就是误杀——这里豁免；
+                            // 卡在弹窗/授权框时进程 CPU 时间几乎不动。读不到按"在忙"处理：宁可漏判也不误杀。
+                            bool procBusy = true;
+                            try
+                            {
+                                process.Refresh();
+                                TimeSpan nowCpu = process.TotalProcessorTime;
+                                if (prevProcCpuValid && nowCpu > TimeSpan.Zero && nowCpu >= prevProcCpu)
+                                    procBusy = (nowCpu - prevProcCpu).TotalSeconds > _p.FrameCheckIntervalSeconds * NoRenderProcBusyCoreFraction;
+                                if (nowCpu > TimeSpan.Zero) { prevProcCpu = nowCpu; prevProcCpuValid = true; }
+                            }
+                            catch { prevProcCpuValid = false; }
+
+                            FileLogger.Diag("poll", "块[" + a + "," + b + "] 硬件判活：宽限内=" + !beyondGrace
+                                + "  cpu=" + (hs.CpuPercent.HasValue ? hs.CpuPercent.Value.ToString("F0") + "%" : "--")
+                                + "  gpu=" + (hs.GpuPercent.HasValue ? hs.GpuPercent.Value.ToString("F0") + "%" : "--")
+                                + "  vram=" + (hs.MemPercent.HasValue ? hs.MemPercent.Value.ToString("F0") + "%" : "--")
+                                + "  三路低于" + NoRenderThresholdPercent + "%=" + hwIdle
+                                + "  进程在忙=" + procBusy
+                                + "  首现=" + (noRenderSince != null));
+
+                            if (beyondGrace && hwIdle && !procBusy)
+                            {
+                                if (noRenderSince == null)
+                                {
+                                    // 首现先记录，下一轮复查仍成立才杀（与无进展超时同一套去抖，防采样撞上换帧间隙）
+                                    noRenderSince = DateTime.Now;
+                                    LogWarn(Localizer.Tf("log.fr.noRenderFirst", "块[{0},{1}] 启动 {2}s 硬件占用率均低于 {3}% 且无产出，疑未进入渲染状态，下一轮复查。", a, b, NoRenderGraceSeconds(_p), NoRenderThresholdPercent));
+                                }
+                                else
+                                {
+                                    LogWarn(Localizer.Tf("log.fr.noRenderKill", "块[{0},{1}] 复查确认未进入渲染状态（三路占用率持续低于 {2}% 且无产出），结束进程并按机制间隔重试。", a, b, NoRenderThresholdPercent));
+                                    KillTree(process);
+                                    return BlockOutcome.FailedAbnormal;
+                                }
+                            }
+                            else noRenderSince = null;   // 出现渲染活动 / 进程在忙 / 回到宽限内，撤回首现
+                        }
+                    }
+                    else
+                    {
+                        noRenderSince = null;        // 已有产物、进程已退出或探针不可用：本判据不参与
                     }
 
                     // 已退出且已有部分产物：终态且能续，立即判尝试失败（让外层前进到缺口）
@@ -569,6 +663,7 @@ namespace RenderServerGui.Services
             }
             finally
             {
+                try { probe?.Dispose(); } catch { }
                 try { process?.Dispose(); } catch { }
             }
         }
@@ -652,6 +747,20 @@ namespace RenderServerGui.Services
                 if (stepCandidate > 1) step = stepCandidate;
             }
             return $"{head} -frame {a} {b} {step}";
+        }
+
+        /// <summary>
+        /// 硬件判活：设备级三路占用率全部低于阈值 = 未进入渲染状态（三路 AND，一路高即在干活）。
+        /// 读不到的路跳过不参与判定（Unavailable ≠ 0）；有效路不足 2 路时无法判定，返回 false 维持旧模式。
+        /// </summary>
+        private static bool HardwareSaysIdle(HardwareProbe.Sample s, int thresholdPercent)
+        {
+            if (s == null) return false;
+            int valid = 0, below = 0;
+            if (s.CpuPercent.HasValue) { valid++; if (s.CpuPercent.Value < thresholdPercent) below++; }
+            if (s.GpuPercent.HasValue) { valid++; if (s.GpuPercent.Value < thresholdPercent) below++; }
+            if (s.MemPercent.HasValue) { valid++; if (s.MemPercent.Value < thresholdPercent) below++; }
+            return valid >= 2 && below == valid;
         }
 
         /// <summary>杀整棵进程树。杀后立即返回，由游标推进/重试决定下一步；不做额外空载等待。</summary>
