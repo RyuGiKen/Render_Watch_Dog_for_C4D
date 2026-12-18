@@ -64,10 +64,20 @@ namespace RenderServerGui.Services
 
         /// <summary>连续多少块"原地卡起点即失败"判为全局问题并熔断。</summary>
         private const int CircuitBreakerBlocks = 3;
-        /// <summary>块产物已全落定、被我杀掉的进程，到下次启动的极短空载秒数。</summary>
-        private const int PostKillIdleSeconds = 1;
+        /// <summary>
+        /// 强杀进程后到下次启动的空载秒数。C4D 2027 渲完不退出、只能强杀，强杀后实例清理
+        /// 与单实例互斥释放需要几秒；实测间隔 1~2s 时约 1/3 概率下一个实例不建窗口不渲染，
+        /// 放宽到 10s 后应大幅降低。
+        /// </summary>
+        private const int PostKillIdleSeconds = 10;
         /// <summary>清理残留进程后到首次启动的等待秒数。</summary>
         private const int PreexistingKillSeconds = 3;
+        /// <summary>
+        /// GUI 模式下进程启动后仍无主窗口的容忍秒数：C4D 正常启动约 30s 内建窗口（建窗口即开始渲染），
+        /// 超过此时长仍无窗口 = 未进入渲染状态（被单实例吞掉/卡在初始化），直接判失败重试，
+        /// 不用干等无进展超时。仅 Cinema 4D 模式使用；Commandline 无窗口，不适用。
+        /// </summary>
+        private const int NoWindowGraceSeconds = 90;
 
         /// <summary>后台调度线程。</summary>
         private Thread _worker;
@@ -92,6 +102,12 @@ namespace RenderServerGui.Services
 
         /// <summary>首次启动前若发现同名渲染进程已在运行，回调 UI 询问如何处理（返回决策）。为 null 时按"停止队列"保守处理。</summary>
         public Func<int, PreexistingChoice> PreexistingHandler { get; set; }
+
+        /// <summary>
+        /// 是否为带主窗口的 GUI 渲染（Cinema 4D.exe）。窗口类信号（无响应 / 无窗口卡死）
+        /// 只对本模式生效；Commandline.exe 无界面、天生无窗口，一律不做窗口检测。
+        /// </summary>
+        public bool GuiMode { get; set; } = true;
 
         /// <summary>启动分块调度：打印参数概览并拉起后台线程。</summary>
         public void Start(ModeProfile profile)
@@ -366,6 +382,9 @@ namespace RenderServerGui.Services
                     FileLogger.Exception("block", ex);
                 }
 
+                // 块启动前清残留：上一块强杀后偶有实例没退干净，会被新实例的单实例机制吞掉
+                SweepLeftovers();
+
                 process = Process.Start(psi);
                 LogInfo(Localizer.Tf("log.fr.blockStart", "启动渲染 块[{0},{1}] PID {2}  参数: {3}", a, b, process.Id, psi.Arguments));
 
@@ -425,18 +444,32 @@ namespace RenderServerGui.Services
                                       (DateTime.Now - lastProgress).TotalSeconds > _currentTask.FrameTimeoutSeconds;
                     bool crash = ProcessHealth.IsBugReportRecent(_p.ReportPath, crashWindow);
 
+                    // 窗口类信号只对 GUI 模式（Cinema 4D.exe）有意义；Commandline 无窗口，整段跳过
+                    bool unresponsive = false;
+                    bool noWindow = false;
+                    if (!exited && GuiMode)
+                    {
+                        try { process.Refresh(); } catch { }
+                        noWindow = process.MainWindowHandle == IntPtr.Zero;
+                        unresponsive = !noWindow && !ProcessHealth.IsResponding(process);
+                    }
+
                     FileLogger.Diag("poll", "块[" + a + "," + b + "] 判定：无进展超时=" + noProgress
                         + "(阈值" + _currentTask.FrameTimeoutSeconds + "s)"
                         + "  崩溃报告在时窗=" + crash
                         + "  时窗=" + crashWindow.TotalSeconds.ToString("F0") + "s"
                         + "  报告路径=" + _p.ReportPath
-                        + "  报告文件存在=" + File.Exists(_p.ReportPath));
+                        + "  报告文件存在=" + File.Exists(_p.ReportPath)
+                        + (GuiMode ? "  无窗口=" + noWindow + "  无响应=" + unresponsive : "  (Commandline 无窗口，跳过窗口检测)"));
 
-                    bool unresponsive = false;
-                    if (!exited)
+                    // GUI 模式：启动后长时间不建窗口 = 未进入渲染状态（被单实例吞掉/卡初始化），
+                    // 不必等无进展超时，直接判失败重试。Commandline 无窗口，不参与此判定。
+                    if (GuiMode && !exited && noWindow && written == 0 &&
+                        (DateTime.Now - startT).TotalSeconds > NoWindowGraceSeconds)
                     {
-                        try { process.Refresh(); } catch { }
-                        unresponsive = process.MainWindowHandle != IntPtr.Zero && !ProcessHealth.IsResponding(process);
+                        LogWarn(Localizer.Tf("log.fr.noWindow", "块[{0},{1}] 启动 {2}s 仍无渲染窗口且无产出，判未进入渲染状态，结束进程重试。", a, b, NoWindowGraceSeconds));
+                        KillTree(process);
+                        return BlockOutcome.FailedAbnormal;
                     }
 
                     // 已退出且已有部分产物：终态且能续，立即判尝试失败（让外层前进到缺口）
@@ -643,6 +676,30 @@ namespace RenderServerGui.Services
             SleepIdle(PreexistingKillSeconds); // 稍候确保句柄释放
             LogInfo(Localizer.T("log.fr.preexistCleared", "残留进程已清理，开始渲染。"));
             return true;
+        }
+
+        /// <summary>
+        /// 块间残留清扫：启动下一个渲染进程前，静默结束同名残留进程（不弹窗——队列启动时
+        /// 已征得清退同意，这里只清"我们自己上一块强杀后没退干净"的残留，避免新实例被
+        /// 单实例机制吞掉。命中才等待，无残留零开销。
+        /// </summary>
+        private void SweepLeftovers()
+        {
+            Process[] leftovers;
+            try { leftovers = Process.GetProcessesByName(_p.ProcessName); }
+            catch (Exception ex) { FileLogger.Exception("sweep", ex); return; }
+
+            if (leftovers == null || leftovers.Length == 0) return;
+
+            int count = leftovers.Length;
+            FileLogger.Diag("sweep", "块启动前残留清扫：进程名=" + _p.ProcessName + "  命中=" + count);
+            LogWarn(Localizer.Tf("log.fr.sweepLeft", "启动前发现 {0} 个残留 {1} 进程，正在清理…", count, _p.ProcessName));
+            foreach (var p in leftovers)
+            {
+                try { KillTree(p); }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            SleepIdle(PreexistingKillSeconds);
         }
 
         /// <summary>调用 taskkill 执行参数（.NET Framework 无进程树 Kill 的兜底）。</summary>

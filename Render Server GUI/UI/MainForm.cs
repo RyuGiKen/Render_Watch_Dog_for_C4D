@@ -812,7 +812,11 @@ namespace RenderServerGui.UI
                 ? (IRenderController)new FrameRenderController()
                 : new TeamRenderController();
             if (_controller is FrameRenderController frc)
+            {
                 frc.PreexistingHandler = AskPreexisting;
+                // 窗口类信号（无响应/无窗口卡死）只对 Cinema 4D.exe 有意义；Commandline 无界面，不做窗口检测
+                frc.GuiMode = _cfg.Mode == RenderMode.Cinema4D;
+            }
             _controller.Log += OnControllerLog;
             _controller.StatusChanged += OnControllerStatus;
             _controller.FrameProgressChanged += OnControllerProgress;

@@ -85,10 +85,10 @@
 
   <!-- ================= ②③ 分块，三层 ================= -->
   <h2 class="c4d">②③ Cinema 4D.exe ／ Commandline.exe（共用代码 · 多任务队列 · 外层/内层）</h2>
-  <div class="diff">同一段代码，只是 exe 与崩溃路径不同。<b>唯一信号差别：Commandline 无窗口 → 不检测「无响应」</b>。<b>三层循环</b>：最外层按队列顺序切任务（每任务启动时一次目录枚举建帧状态表），中层游标逐块推进，内层观察单个进程。块 <code>[a,b]</code> = 从首个缺帧 <code>a</code> 起，<b>停在下一个已落定帧之前</b>，且 ≤ <code>min(a+N-1,末帧)</code>；N=1 即单帧。挂起判活＝<b>无进展超时(默认600s)内无产物写入</b>（每任务可独立设置）。</div>
+  <div class="diff">同一段代码，只是 exe 与崩溃路径不同。<b>窗口类信号（无响应 / 无窗口卡死）只对 Cinema 4D.exe 生效；Commandline.exe 无界面、天生无窗口，一律跳过窗口检测</b>。<b>三层循环</b>：最外层按队列顺序切任务（每任务启动时一次目录枚举建帧状态表），中层游标逐块推进，内层观察单个进程。块 <code>[a,b]</code> = 从首个缺帧 <code>a</code> 起，<b>停在下一个已落定帧之前</b>，且 ≤ <code>min(a+N-1,末帧)</code>；N=1 即单帧。挂起判活＝<b>无进展超时(默认600s)内无产物写入</b>（每任务可独立设置）。</div>
   <div class="params">
-    <span>任务数上限 <b>99</b></span><span>任务间冷却 <b>60s</b>(=帧间冷却)</span><span>最大分块长度 N <b>1</b>(≥1，夹到范围·按任务)</span><span>检查间隔 <b>30s</b></span><span>历史产物落定需距写入≥ <b>60s</b></span><span>帧状态表 <b>0/1/2</b></span>
-    <span>启动前空载冷却按结果 <b>1/30/60s</b>；自然退出后 <b>90s</b>(60帧间冷却+30检查间隔，散热)</span>
+    <span>任务数上限 <b>99</b></span><span>任务间冷却 <b>60s</b>(=帧间冷却)</span><span>最大分块长度 N <b>1</b>(≥1，夹到范围·按任务)</span><span>检查间隔 <b>30s</b></span><span>历史产物落定需距写入≥ <b>60s</b></span><span>帧状态表 <b>0/1/2</b></span><span>强杀后空载 <b>10s</b> 再启动</span><span>无窗口容忍 <b>90s</b>(仅Cinema4D)</span>
+    <span>启动前空载冷却按结果 <b>10/30/60s</b>；自然退出后 <b>90s</b>(60帧间冷却+30检查间隔，散热)</span>
     <span>无进展判挂起 <b>600s</b>(按任务)</span><span>最大异常次数 <b>5</b></span><span>帧最大失败次数 <b>4</b></span><span>崩溃时窗 <b>30×6.5=195s</b></span>
   </div>
 
@@ -109,7 +109,7 @@
     <div class="branch">
       <div class="row"><span class="edge e-sig">跳过已落定</span><span class="node">cursor 越过表中连续 <code>2</code> 的帧（续渲/重叠）</span></div>
       <div class="row"><span class="edge e-sig">取块</span><span class="node ok">a = 首个缺帧；hi = min(a+N-1, 末帧)；<b>从 a 向后扩，遇表中 2 或到 hi 即停</b> → 块 [a,b]。<b>块内不含任何已落定帧</b>，故 <code>-frame a b 1</code> 不会覆盖已有成品；零散缺帧时自动退化为单帧块</span></div>
-      <div class="row"><span class="edge e-cool">启动前空载冷却(按上次结果 1/30/60s；首次0)</span><span class="node">启动进程 <code>-render "scene" -frame a b 1</code>（N=1 时 <code>-frame a</code>）</span><span class="edge e-sig">→</span><span class="node kill">进入【内层】观察</span></div>
+      <div class="row"><span class="edge e-cool">启动前空载冷却(按上次结果 <b>10</b>/30/60s；首次0) + <b>块间残留清扫</b>(静默清同名残留)</span><span class="node">启动进程 <code>-render "scene" -frame a b 1</code>（N=1 时 <code>-frame a</code>）</span><span class="edge e-sig">→</span><span class="node kill">进入【内层】观察</span></div>
       <div class="row"><span class="edge e-sig">内层返回</span><span class="node dec">结果？</span></div>
       <div class="branch">
         <div class="row"><span class="edge e-now">成功·我杀的</span><span class="node ok">整块置 2；cursor=b+1</span><span class="tag">下次冷却 1s</span></div>
@@ -137,9 +137,10 @@
       <div class="row"><span class="edge e-sig">②b written 齐但进程仍在？</span><span class="node">再看<b>静默期</b>：块内最新 mtime 距今 ≥ 帧间冷却60s → <span class="k-warn">杀</span>「写完未退出」计成功；<b>未静默则继续轮询，不杀、不计成功</b>（避免把正在写的半截文件判为落定）</span></div>
       <div class="row"><span class="edge e-sig">③ 有产物写入活动？</span><span class="node"><code>written</code> 增加 或 块内产物 mtime 前进（<b>正在写盘的半截文件也算</b>）→ 重置「无进展计时」</span></div>
       <div class="row"><span class="edge e-sig">④ 无进展超时(按任务,默认600s)？</span><span class="node bad">进程活着但持续<b>无任何产物写入</b> → 首现记录；<b>下一轮复查仍超时 → <span class="k-bad">杀进程树</span> 返回「尝试失败」</b>（不走异常去抖，出现写入即恢复计时）</span></div>
+      <div class="row"><span class="edge e-sig">④b <b>仅Cinema4D</b>：启动 90s 仍无渲染窗口 且 written==0？</span><span class="node bad">有窗口才算进入渲染态（C4D 正常约 30s 内建窗）；<b>无窗口＋无产出＝被单实例吞掉/卡初始化</b> → <span class="k-bad">杀进程树</span> 返回「尝试失败」，不等无进展超时。<b>Commandline 无窗口，跳过此项</b></span></div>
       <div class="row"><span class="edge e-sig">⑤ 崩溃报告在195s时窗内 或 已退出且 written==0（真·无产物/秒退）？</span><span class="node bad">是 → 异常计数 +1（X/5）；<b>=5 → <span class="k-bad">杀进程树</span> 返回「尝试失败」</b></span></div>
       <div class="row"><span class="edge e-sig">⑥ 已退出且只写了部分（0 &lt; written &lt; 块长）</span><span class="node">立即 <span class="k-warn">返回「尝试失败」</span>（外层按表结算后前进到缺口续渲，不空等去抖）</span></div>
-      <div class="row"><span class="edge e-sig">⑦ 仅无响应(未无进展超时)</span><span class="node"><b>仅Cinema4D可观测，Commandline恒跳过</b>；只提示一次，异常计数<span class="k-ok">清零</span> → 等下一tick</span></div>
+      <div class="row"><span class="edge e-sig">⑦ <b>仅Cinema4D</b>：无响应(未无进展超时)</span><span class="node">有窗口且不响应＝高负载常态；只提示一次，异常计数<span class="k-ok">清零</span> → 等下一tick。<b>Commandline 无窗口，跳过此项</b></span></div>
       <div class="row"><span class="edge e-now">⑧ 以上都不成立(正常推进)</span><span class="node ok">异常计数保持/清零 → 等下一tick</span></div>
     </div>
     <div class="row"><span class="tag"><b>两套落定口径</b>：① 启动时扫历史产物 → 存在·非空·距最后写入≥帧间冷却(60s)（防别的进程还在写）；② 块结算 → 进程已退出 + 存在·非空（句柄已关即写完）。帧间冷却另用于 ②b 静默期与块间散热；<b>0 字节一律不算落定</b>。</span></div>
@@ -173,7 +174,7 @@
     <div class="row">• <b>报错(崩溃报告)：</b>195s 时窗命中即+1、达最大异常次数(5)才杀、出窗清零——与①同款去抖。</div>
     <div class="row">• <b>推进/跳过：</b>前进就重置焦点失败计数；原地卡满帧最大失败(4)才跳起点帧，游标只前进。任务启动时全范围扫描识别空洞，无需用户手填范围。</div>
     <div class="row">• <b>熔断：</b>连续3块原地即失败→判全局问题，<b>跳过当前任务继续下一任务</b>（不再终止整场）；「停止」操作仍是终止整场。</div>
-    <div class="row">• <b>冷却：</b>每块启动前空载冷却(无渲染)：自杀成功1s / <b>自然退出90s(帧间冷却60+检查间隔30)</b> / 有进展30s / 异常60s。原实现的散热由「落定需距写入≥60s」在块尾自然形成，改造去掉该判据后以显式等待等价保留，<b>不得缩短</b>。块内 N 帧连渲无冷却，N 越大越省加载也越积热；任务间冷却=帧间冷却。</div>
+    <div class="row">• <b>冷却：</b>每块启动前空载冷却(无渲染)：自杀成功<b>10s</b>（C4D 2027 渲完不退出、只能强杀；强杀后实例清理与单实例互斥释放需几秒，实测 1~2s 间隔约 1/3 概率下一个实例不建窗口不渲染）/ <b>自然退出90s(帧间冷却60+检查间隔30)</b> / 有进展30s / 异常60s。原实现的散热由「落定需距写入≥60s」在块尾自然形成，改造去掉该判据后以显式等待等价保留，<b>不得缩短</b>。块内 N 帧连渲无冷却，N 越大越省加载也越积热；任务间冷却=帧间冷却。</div>
     <div class="row">• <b>范围夹取：</b>所有帧号/块端点自动夹进当前任务的 [起始帧, 结束帧]，N 允许 ≥ 总帧数一次渲完。</div>
   </div>
 </div>
