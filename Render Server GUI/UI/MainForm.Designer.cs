@@ -147,6 +147,9 @@ namespace RenderServerGui.UI
             this.lblLogTitle = new Label();
             this.btnClearLog = new Button();
 
+            // 硬件占用探针读数（顶栏语言下拉右侧，小号等宽字体，固定宽度避免顶栏抖动换行）
+            this.lblProbe = new Label();
+
             ((System.ComponentModel.ISupportInitialize)(this.numTrPort)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.numTrInterval)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.numTrHang)).BeginInit();
@@ -186,6 +189,7 @@ namespace RenderServerGui.UI
             this.panelTop.Controls.Add(this.chkKeepAwake);
             this.panelTop.Controls.Add(this.lblLang);
             this.panelTop.Controls.Add(this.cmbLang);
+            this.panelTop.Controls.Add(this.lblProbe);
             this.panelTop.Dock = DockStyle.Top;
             this.panelTop.Name = "panelTop";
             this.panelTop.FlowDirection = FlowDirection.LeftToRight;
@@ -201,20 +205,30 @@ namespace RenderServerGui.UI
 
             this.cmbMode.DropDownStyle = ComboBoxStyle.DropDownList; this.cmbMode.FormattingEnabled = true;
             this.cmbMode.Items.AddRange(new object[] { "Team Render（看门狗）", "Cinema 4D（单帧）", "Commandline（单帧）" });
-            this.cmbMode.Name = "cmbMode"; this.cmbMode.Size = new Size(200, 25); this.cmbMode.Margin = new Padding(3, 9, 8, 3);
+            this.cmbMode.Name = "cmbMode"; this.cmbMode.Size = new Size(180, 25); this.cmbMode.Margin = new Padding(3, 9, 8, 3);
 
             this.btnStart.Name = "btnStart"; this.btnStart.Size = new Size(84, 28); this.btnStart.Text = "启动"; this.btnStart.UseVisualStyleBackColor = true; this.btnStart.Margin = new Padding(3, 8, 3, 3);
-            this.btnStop.Enabled = false; this.btnStop.Name = "btnStop"; this.btnStop.Size = new Size(84, 28); this.btnStop.Text = "停止"; this.btnStop.UseVisualStyleBackColor = true; this.btnStop.Margin = new Padding(3, 8, 12, 3);
+            this.btnStop.Enabled = false; this.btnStop.Name = "btnStop"; this.btnStop.Size = new Size(84, 28); this.btnStop.Text = "停止"; this.btnStop.UseVisualStyleBackColor = true; this.btnStop.Margin = new Padding(3, 8, 8, 3);
             this.lblStatusDot.BackColor = Color.Gray; this.lblStatusDot.BorderStyle = BorderStyle.FixedSingle;
             this.lblStatusDot.Name = "lblStatusDot"; this.lblStatusDot.Size = new Size(18, 18); this.lblStatusDot.Margin = new Padding(3, 12, 3, 3);
-            this.lblStatusText.AutoSize = true; this.lblStatusText.Name = "lblStatusText"; this.lblStatusText.Text = "已停止"; this.lblStatusText.Margin = new Padding(3, 13, 12, 3);
-            this.progressBar.Name = "progressBar"; this.progressBar.Size = new Size(150, 20); this.progressBar.Visible = false; this.progressBar.Margin = new Padding(3, 12, 8, 3);
+            this.lblStatusText.AutoSize = true; this.lblStatusText.Name = "lblStatusText"; this.lblStatusText.Text = "已停止"; this.lblStatusText.Margin = new Padding(3, 13, 6, 3);
+            this.progressBar.Name = "progressBar"; this.progressBar.Size = new Size(110, 20); this.progressBar.Visible = false; this.progressBar.Margin = new Padding(3, 12, 8, 3);
             this.chkKeepAwake.AutoSize = true; this.chkKeepAwake.Checked = true; this.chkKeepAwake.CheckState = CheckState.Checked;
-            this.chkKeepAwake.Name = "chkKeepAwake"; this.chkKeepAwake.Text = "阻止睡眠"; this.chkKeepAwake.UseVisualStyleBackColor = true; this.chkKeepAwake.Margin = new Padding(3, 13, 12, 3);
+            this.chkKeepAwake.Name = "chkKeepAwake"; this.chkKeepAwake.Text = "阻止睡眠"; this.chkKeepAwake.UseVisualStyleBackColor = true; this.chkKeepAwake.Margin = new Padding(3, 13, 8, 3);
             this.lblLang.AutoSize = true; this.lblLang.TextAlign = ContentAlignment.MiddleCenter;
             this.lblLang.Name = "lblLang"; this.lblLang.Text = "语言"; this.lblLang.Margin = new Padding(3, 13, 4, 3);
             this.cmbLang.DropDownStyle = ComboBoxStyle.DropDownList; this.cmbLang.FormattingEnabled = true;
-            this.cmbLang.Name = "cmbLang"; this.cmbLang.Size = new Size(130, 25); this.cmbLang.Margin = new Padding(3, 9, 3, 3);
+            this.cmbLang.Name = "cmbLang"; this.cmbLang.Size = new Size(110, 25); this.cmbLang.Margin = new Padding(3, 9, 3, 3);
+
+            // lblProbe：实时显示目标进程 CPU / GPU / VRAM 占用率（HardwareProbe 数据，本轮仅显示）
+            // 固定宽度 + AutoSize=false：数值变化不改变宽度，顶栏 FlowLayoutPanel 不会因此抖动换行
+            this.lblProbe.AutoSize = false;
+            this.lblProbe.Name = "lblProbe";
+            this.lblProbe.Text = "CPU --%  GPU --%  VRAM --%";
+            this.lblProbe.Font = new Font("Consolas", 8F);
+            this.lblProbe.Size = new Size(175, 18);
+            this.lblProbe.TextAlign = ContentAlignment.MiddleLeft;
+            this.lblProbe.Margin = new Padding(6, 15, 0, 3);
 
             // panelParams（左侧参数列，超高自动滚动）
             this.panelParams.Controls.Add(this.grpTeamRender);
@@ -559,5 +573,7 @@ namespace RenderServerGui.UI
         private RichTextBox rtbLog;
         private Label lblLogTitle;
         private Button btnClearLog;
+
+        private Label lblProbe;
     }
 }

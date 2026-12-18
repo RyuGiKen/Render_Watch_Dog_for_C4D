@@ -31,6 +31,12 @@ namespace RenderServerGui.UI
         /// <summary>是否正在程序性刷新 ListBox（抑制 SelectedIndexChanged 回写）。</summary>
         private bool _suppressTaskSelect;
 
+        // ---------- 硬件占用探针（本轮仅采集 + UI 实时显示，不做判定）----------
+        /// <summary>硬件占用探针实例（PDH + DXGI + 进程 API），运行期复用。</summary>
+        private HardwareProbe _probe;
+        /// <summary>探针采样定时器（1 秒），驱动顶栏读数刷新。</summary>
+        private System.Windows.Forms.Timer _probeTimer;
+
         /// <summary>初始化窗体：装配语言与数值范围、事件，载入配置并应用界面语言。</summary>
         public MainForm()
         {
@@ -38,6 +44,7 @@ namespace RenderServerGui.UI
             ConfigureNumericRanges();
             BuildLanguageMenu();
             WireEvents();
+            InitProbe();
             LoadConfigIntoUi();
 
             // 应用持久化语言
@@ -80,6 +87,53 @@ namespace RenderServerGui.UI
             num.Maximum = max;
             num.DecimalPlaces = 0;
             num.ThousandsSeparator = false;
+        }
+
+        // ---------- 硬件占用探针（仅采集 + 顶栏显示，判定下一轮接入）----------
+
+        /// <summary>初始化探针与 1 秒采样定时器。探针本身零依赖、只读，随时可采。</summary>
+        private void InitProbe()
+        {
+            _probe = new HardwareProbe();
+            _probeTimer = new System.Windows.Forms.Timer();
+            _probeTimer.Interval = 1000;
+            _probeTimer.Tick += OnProbeTick;
+            _probeTimer.Start();
+        }
+
+        /// <summary>
+        /// 每秒采样一次：读**设备级**占用率（整机 CPU / 主 GPU 卡 / 主卡显存）刷新顶栏读数。
+        /// 不依赖任何目标进程，C4D 开没开都显示。本轮只显示，不做任何判定。
+        /// </summary>
+        private void OnProbeTick(object sender, EventArgs e)
+        {
+            try
+            {
+                if (_probe == null || IsDisposed) return;
+
+                var s = _probe.TakeSample();
+
+                lblProbe.Text = "CPU " + FmtProbe(s.CpuPercent)
+                              + "  GPU " + FmtProbe(s.GpuPercent)
+                              + "  VRAM " + FmtProbe(s.MemPercent);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Exception("probe-tick", ex);
+            }
+        }
+
+        /// <summary>占用率格式化：读不到显示 "--%"（不伪造 0，避免与真实的 0% 混淆）。</summary>
+        private static string FmtProbe(double? v)
+        {
+            return v.HasValue ? v.Value.ToString("0") + "%" : "--%";
+        }
+
+        /// <summary>释放探针资源（关窗/退出时调用）。</summary>
+        private void ShutdownProbe()
+        {
+            try { if (_probeTimer != null) { _probeTimer.Stop(); _probeTimer.Dispose(); _probeTimer = null; } } catch { }
+            try { if (_probe != null) { _probe.Dispose(); _probe = null; } } catch { }
         }
 
         /// <summary>集中订阅界面事件。</summary>
@@ -1372,6 +1426,7 @@ namespace RenderServerGui.UI
         private void OnFormClosingHandler(object sender, FormClosingEventArgs e)
         {
             _uiReady = false;
+            ShutdownProbe(); // 停采样定时器并释放 PDH 句柄
             if (_controller != null && _controller.IsRunning)
             {
                 _controller.Stop();
