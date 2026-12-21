@@ -160,21 +160,24 @@ namespace RenderServerGui.Services
             if (magic != "QC4D" && magic != "XC4D")
                 throw new InvalidDataException("不是可识别的 Cinema 4D 二进制工程（文件头 " + magic + "）");
 
-            // C4D 把渲染设置对象写在文档末尾：先从尾部 32MB 扫描（毫秒级），
-            // 找不到再回退全文件，保证小文件/异常布局仍正确。
-            var blocks = FindRenderBlocks(data, data.ScanStart);
-            if (blocks.Count == 0 && data.ScanStart > 0)
-                blocks = FindRenderBlocks(data, 0);
-            var rangeStrings = FindFrameRangeStrings(data, data.ScanStart);
-            if (rangeStrings.Count == 0 && data.ScanStart > 0)
-                rangeStrings = FindFrameRangeStrings(data, 0);
-            double[] timeline = FindDocumentTimeline(data, data.ScanStart);   // [currentSec, minSec, maxSec]
-            if (timeline == null && data.ScanStart > 0)
-                timeline = FindDocumentTimeline(data, 0);   // 尾部没有时回退全文件
+            // 单趟扫描（方案 A+B+C）：一次块遍历同时取渲染块 / 帧串 / 时间轴 / 帧率。
+            // C4D 把渲染设置写在文档末尾，先扫尾部 32MB。
+            //
+            // 回退条件取「解析结果是否完整」而非「某子项是否为空」：旧实现对每个子扫描
+            // 各自判断"没找到→回退全文件"，无帧串的 ALLFRAMES 工程会因帧串为空而逐字节
+            // 重扫整个文件（分钟级）。这里只在尾部数据真的撑不起帧范围解析时才回退：
+            //   ① 连渲染块都没有（无从解析）；
+            //   ② 有 CUSTOM 块但帧串为空——CUSTOM 帧串不在主块链里、可能落在尾部窗口之外；
+            //   ③ 时间轴为空且存在依赖时间轴的块（ALLFRAMES/PREVIEWRANGE/CURRENTFRAME）。
+            // 满足任一才回退全文件再扫一次；否则尾部结果直接用（秒级）。
+            var scan = ScanWindow(data, data.ScanStart);
+            if (NeedFullRescan(scan) && data.ScanStart > 0)
+                scan = ScanWindow(data, 0);
 
-            // 从二进制推断文档帧率（BaseTime 分母 LCM + 常见帧率约束）
-            double docFps = DetectDocumentFps(data, data.ScanStart);
-            if (docFps <= 0) docFps = 30.0;
+            var blocks = scan.Blocks;
+            var rangeStrings = scan.RangeStrings;
+            double[] timeline = scan.Timeline;   // [currentSec, minSec, maxSec]
+            double docFps = scan.DocFps > 0 ? scan.DocFps : 30.0;
 
             // CUSTOM 帧串归属：每个帧串归给「它前面最近的那一个块」。
             // 注意不能反过来按块去找后面的帧串——那样同一个帧串会被它后面的
@@ -696,6 +699,198 @@ namespace RenderServerGui.Services
             return list;
         }
 
+        // ------------------------------------------------------------------
+        // 单趟扫描（方案 A+B+C）：
+        // 一次 1MB 块遍历同时识别 渲染块锚点 / 帧串(两种格式) / 时间轴 / 帧率分母，
+        // 全部在 byte[] 上做位移解析，彻底消除旧实现「逐字节 U32BE(4 次 ReadByte)」
+        // 以及「四种模式各自全文件遍历一遍」的开销。
+        // ------------------------------------------------------------------
+
+        private sealed class ScanResult
+        {
+            public readonly List<Block> Blocks = new List<Block>();
+            public readonly List<KeyValuePair<long, string>> RangeStrings = new List<KeyValuePair<long, string>>();
+            public double[] Timeline;   // [currentSec, minSec, maxSec]
+            public double DocFps;       // <=0 表示未推断出
+        }
+
+        /// <summary>
+        /// 单趟块扫描：from 起至文件末尾，一次遍历收集所有模式。
+        /// 需要随机访问的验证（ReadChain / TryReadEntry）在遍历后按稀疏锚点位置做，次数极少。
+        /// </summary>
+        private static ScanResult ScanWindow(MappedFile d, long from)
+        {
+            var res = new ScanResult();
+            long n = d.Length;
+            const int Chunk = 1024 * 1024;
+            const int Overlap = 256;   // 覆盖最长模式：帧串 4+100=104、时间轴 5*17=85
+            const int Elem = 17;
+
+            var xresAnchors = new List<long>();
+            var seenXres = new HashSet<long>();
+            var fsAnchors = new List<long>();
+            var seenFs = new HashSet<long>();
+            var seenBare = new HashSet<long>();
+            var bareStrings = new List<KeyValuePair<long, string>>();
+            var dens = new List<double>();
+            double[] fallback4 = null;
+
+            for (long baseOff = from; baseOff < n; baseOff += Chunk)
+            {
+                long want = Math.Min((long)Chunk + Overlap, n - baseOff);
+                var buf = new byte[(int)want];
+                d.ReadBlock(baseOff, buf);
+                int m = (int)want;
+
+                for (int j = 0; j < m; j++)
+                {
+                    byte bj = buf[j];
+
+                    // --- XRES(5008) 锚点：00 00 13 90 ---
+                    if (bj == 0x00 && j + 4 <= m &&
+                        buf[j + 1] == 0x00 && buf[j + 2] == 0x13 && buf[j + 3] == 0x90)
+                    {
+                        long abs = baseOff + j;
+                        if (seenXres.Add(abs)) xresAnchors.Add(abs);
+                    }
+
+                    // --- 帧串条目头：0F 00 00 13 97 0F（id=5015）---
+                    if (bj == EntryMarker && j + 6 <= m &&
+                        buf[j + 1] == 0x00 && buf[j + 2] == 0x00 && buf[j + 3] == 0x13 &&
+                        buf[j + 4] == 0x97 && buf[j + 5] == EntryMarker)
+                    {
+                        long abs = baseOff + j;
+                        if (seenFs.Add(abs)) fsAnchors.Add(abs);
+                    }
+
+                    // --- 裸帧串 [u32 len][UTF-16BE]，len 偶数 2..100（块内位移解析）---
+                    if (j + 4 <= m)
+                    {
+                        uint len = ((uint)buf[j] << 24) | ((uint)buf[j + 1] << 16) |
+                                   ((uint)buf[j + 2] << 8) | buf[j + 3];
+                        if (len >= 2 && len <= 100 && (len & 1) == 0 && j + 4 + len <= m)
+                        {
+                            long abs = baseOff + j;
+                            if (seenBare.Add(abs))
+                            {
+                                var s = Encoding.BigEndianUnicode.GetString(buf, j + 4, (int)len);
+                                if (IsFrameRangeText(s))
+                                    bareStrings.Add(new KeyValuePair<long, string>(abs, s));
+                            }
+                        }
+                    }
+
+                    // --- BaseTime(0x16)：时间轴 + 帧率分母 ---
+                    if (bj == 0x16)
+                    {
+                        double num, den;
+                        if (TryBareTimeParts(buf, j, out num, out den) && den >= 1 && den <= 240)
+                            dens.Add(den);
+
+                        // 外层按 4 元素(68B)放行，5 元素(85B)在内层再判——与旧实现检测范围一致
+                        if (res.Timeline == null && j + Elem * 4 <= m)
+                        {
+                            double v0, v1, v2, v3;
+                            if (TryBareTimeBuf(buf, j, out v0) &&
+                                TryBareTimeBuf(buf, j + Elem, out v1) &&
+                                TryBareTimeBuf(buf, j + 2 * Elem, out v2) &&
+                                TryBareTimeBuf(buf, j + 3 * Elem, out v3))
+                            {
+                                // 5 元素形态 [cur, min, max, min, max]
+                                if (j + Elem * 5 <= m && Math.Abs(v1 - v3) < 1e-6)
+                                {
+                                    double v4;
+                                    if (TryBareTimeBuf(buf, j + 4 * Elem, out v4) &&
+                                        Math.Abs(v2 - v4) < 1e-6 && v2 > v1)
+                                        res.Timeline = new double[] { v0, v1, v2 };
+                                }
+                                // 4 元素形态 [min, max, min, max]
+                                if (fallback4 == null &&
+                                    Math.Abs(v0 - v2) < 1e-6 && Math.Abs(v1 - v3) < 1e-6 && v1 > v0)
+                                    fallback4 = new double[] { double.NaN, v0, v1 };
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (res.Timeline == null) res.Timeline = fallback4;
+            res.DocFps = ComputeDocFps(dens);
+
+            // 稀疏验证：XRES 锚点 -> 渲染块（RandomAccess，锚点数量极少）
+            var seenBlock = new HashSet<long>();
+            foreach (long p in xresAnchors)
+                BuildBlockAt(d, p, seenBlock, res.Blocks);
+            res.Blocks.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+
+            // 稀疏验证：帧串条目头 -> TryReadEntry（格式1优先）
+            foreach (long p in fsAnchors)
+            {
+                Entry e; long next;
+                if (!TryReadEntry(d, p, out e, out next)) continue;
+                if (e.Type != TypeString && e.Type != TypeFilename) continue;
+                var s = e.Value as string;
+                if (!string.IsNullOrEmpty(s) && IsFrameRangeText(s))
+                    res.RangeStrings.Add(new KeyValuePair<long, string>(p, s));
+            }
+            // 裸串次之（格式2）
+            res.RangeStrings.AddRange(bareStrings);
+            return res;
+        }
+
+        /// <summary>尾部扫描结果是否撑不起帧范围解析、需要回退全文件再扫一次。</summary>
+        private static bool NeedFullRescan(ScanResult scan)
+        {
+            // ① 连渲染块都没有：无从解析输出路径/帧范围
+            if (scan.Blocks.Count == 0) return true;
+
+            bool hasCustom = false, needsTimeline = false;
+            foreach (var b in scan.Blocks)
+            {
+                foreach (var e in b.Entries)
+                {
+                    if (e.Id != IdFrameSequence) continue;
+                    // 与 GetInt 同语义：兼容 int/double 两种存储，其余类型视为未知
+                    int seq;
+                    if (e.Value is int) seq = (int)e.Value;
+                    else if (e.Value is double) seq = (int)(double)e.Value;
+                    else seq = -1;
+                    if (seq == SeqCustom) hasCustom = true;
+                    else if (seq == SeqCurrentFrame || seq == SeqAllFrames || seq == SeqPreviewRange)
+                        needsTimeline = true;
+                    break;
+                }
+            }
+            // ② CUSTOM 帧串不在主块链里、按注释须全文件扫描，不在尾部窗口赌它存在
+            //    （全文件现已改为块读，几秒即可，远好于旧的逐字节分钟级）。
+            if (hasCustom) return true;
+            // ③ 时间轴是这些模式的帧范围来源，尾部没有就得全文件找
+            if (needsTimeline && scan.Timeline == null) return true;
+            return false;
+        }
+
+        /// <summary>由帧率分母集合推断文档帧率（LCM + 常见帧率约束）。</summary>
+        private static double ComputeDocFps(List<double> dens)
+        {
+            if (dens.Count == 0) return 30.0;
+            double lcm = 1;
+            foreach (double x in dens)
+            {
+                double g = Gcd(lcm, x);
+                lcm = (lcm / g) * x;
+                if (lcm > 240) { lcm = 240; break; }
+            }
+            double[] common = { 24, 25, 30, 50, 60 };
+            double best = 30.0, bestDiff = double.MaxValue;
+            foreach (double c in common)
+            {
+                if (Math.Abs(c % lcm) > 1e-9 && Math.Abs(lcm % c) > 1e-9) continue;
+                double diff = Math.Abs(c - 30.0);
+                if (diff < bestDiff) { bestDiff = diff; best = c; }
+            }
+            return best;
+        }
+
         /// <summary>以 RDATA_XRES(5008) 的大端字节为锚点定位全部渲染设置块。</summary>
         private static List<Block> FindRenderBlocks(MappedFile d, long scanFrom)
         {
@@ -708,47 +903,52 @@ namespace RenderServerGui.Services
                 long p = d.IndexOf(anchor, idx);
                 if (p < 0) break;
                 idx = p + 1;
-
-                Block best = null;
-                long from = Math.Max(0, p - 128);
-                for (long o = from; o <= p; o++)
-                {
-                    if (seen.Contains(o)) continue;
-                    // 条目头还须满足第 6 字节也是 0x0F（布局 0F|id4|0F），先过滤掉绝大多数位置，
-                    // 避免对随机字节调用 ReadChain（大文件里这里是主要耗时点）。
-                    if (o + 11 > d.Length || d.Byte(o) != EntryMarker || d.Byte(o + 5) != EntryMarker) continue;
-                    var chain = ReadChain(d, o);
-                    if (chain.Count < 30) continue;
-                    bool hasX = false, hasPath = false;
-                    foreach (var e in chain)
-                    {
-                        if (e.Id == IdXRes) hasX = true;
-                        else if (e.Id == IdPath) hasPath = true;
-                    }
-                    if (!hasX || !hasPath) continue;
-                    if (best == null || chain.Count > best.Entries.Count)
-                    {
-                        // 活动标志：块起始前约 24 字节处有 0F 10 00 00 XX（第二字节 0x10 = active）。
-                        // 该标志与 C4D 官方 GetActiveRenderData() 的活动设置一致。
-                        bool active = false;
-                        long chkFrom = Math.Max(0, o - 48);
-                        for (long q = chkFrom; q + 4 <= o; q++)
-                        {
-                            if (d.Byte(q) == 0x0F && d.Byte(q + 1) == 0x10 &&
-                                d.Byte(q + 2) == 0x00 && d.Byte(q + 3) == 0x00)
-                            { active = true; break; }
-                        }
-                        best = new Block { Offset = o, Entries = chain, IsActive = active };
-                    }
-                }
-                if (best != null)
-                {
-                    seen.Add(best.Offset);
-                    blocks.Add(best);
-                }
+                BuildBlockAt(d, p, seen, blocks);
             }
             blocks.Sort((a, b) => a.Offset.CompareTo(b.Offset));
             return blocks;
+        }
+
+        /// <summary>给定一个 XRES 锚点偏移，在其前方 128B 内试探并构建渲染块（供单趟/独立扫描共用）。</summary>
+        private static void BuildBlockAt(MappedFile d, long p, HashSet<long> seen, List<Block> blocks)
+        {
+            Block best = null;
+            long from = Math.Max(0, p - 128);
+            for (long o = from; o <= p; o++)
+            {
+                if (seen.Contains(o)) continue;
+                // 条目头还须满足第 6 字节也是 0x0F（布局 0F|id4|0F），先过滤掉绝大多数位置，
+                // 避免对随机字节调用 ReadChain（大文件里这里是主要耗时点）。
+                if (o + 11 > d.Length || d.Byte(o) != EntryMarker || d.Byte(o + 5) != EntryMarker) continue;
+                var chain = ReadChain(d, o);
+                if (chain.Count < 30) continue;
+                bool hasX = false, hasPath = false;
+                foreach (var e in chain)
+                {
+                    if (e.Id == IdXRes) hasX = true;
+                    else if (e.Id == IdPath) hasPath = true;
+                }
+                if (!hasX || !hasPath) continue;
+                if (best == null || chain.Count > best.Entries.Count)
+                {
+                    // 活动标志：块起始前约 24 字节处有 0F 10 00 00 XX（第二字节 0x10 = active）。
+                    // 该标志与 C4D 官方 GetActiveRenderData() 的活动设置一致。
+                    bool active = false;
+                    long chkFrom = Math.Max(0, o - 48);
+                    for (long q = chkFrom; q + 4 <= o; q++)
+                    {
+                        if (d.Byte(q) == 0x0F && d.Byte(q + 1) == 0x10 &&
+                            d.Byte(q + 2) == 0x00 && d.Byte(q + 3) == 0x00)
+                        { active = true; break; }
+                    }
+                    best = new Block { Offset = o, Entries = chain, IsActive = active };
+                }
+            }
+            if (best != null)
+            {
+                seen.Add(best.Offset);
+                blocks.Add(best);
+            }
         }
 
         /// <summary>帧范围字符串是否是合法格式（数字、逗号、连字符、空格、分号）。</summary>
@@ -766,6 +966,7 @@ namespace RenderServerGui.Services
         }
 
         /// <summary>
+        /// [已废弃：由 ScanWindow 单趟扫描取代，保留仅作回退参考]
         /// 扫描帧范围字符串，支持两种存储格式：
         ///   1) 标准条目头 0F|id=5015|0F|type=130/131|len|UTF-16BE
         ///   2) 裸字符串 [u32 len][UTF-16BE]（无条目头）
@@ -807,6 +1008,7 @@ namespace RenderServerGui.Services
         }
 
         /// <summary>
+        /// [已废弃：由 ScanWindow + ComputeDocFps 取代，保留仅作回退参考]
         /// 从文件推断文档帧率（fps）。
         /// C4D 的文档 fps 不通过可靠 ID 存储（DOCUMENT_FPS=1001 被插件海量复用），
         /// 但时间轴 BaseTime 的分子/分母 = 帧号/帧率（可能约分）。
@@ -874,6 +1076,7 @@ namespace RenderServerGui.Services
         }
 
         /// <summary>
+        /// [已废弃：由 ScanWindow 单趟扫描取代，保留仅作回退参考]
         /// 提取文档时间轴 [currentSec, minSec, maxSec]。
         /// Cinema 4D 把文档播放范围存成裸 BaseTime 数组，不走标准条目头：
         ///   元素 17 字节 = 0x16 | numerator:double(be) | denominator:double(be)
