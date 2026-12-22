@@ -65,9 +65,8 @@ namespace RenderServerGui.Services
         /// <summary>连续多少块"原地卡起点即失败"判为全局问题并熔断。</summary>
         private const int CircuitBreakerBlocks = 3;
         /// <summary>
-        /// 强杀进程后到下次启动的空载秒数。C4D 2027 渲完不退出、只能强杀，强杀后实例清理
-        /// 与单实例互斥释放需要几秒；实测间隔 1~2s 时约 1/3 概率下一个实例不建窗口不渲染，
-        /// 放宽到 10s 后应大幅降低。
+        /// 强杀进程后到下次启动的空载秒数。C4D 2027 渲完不退出，强杀后实例清理
+        /// 与单实例互斥释放需要几秒，放宽到 10s 后应大幅降低。
         /// </summary>
         private const int PostKillIdleSeconds = 10;
         /// <summary>清理残留进程后到首次启动的等待秒数。</summary>
@@ -639,7 +638,7 @@ namespace RenderServerGui.Services
                         {
                             if (!loggedNoResp)
                             {
-                                LogInfo(Localizer.Tf("log.fr.noRespInfo", "块[{0},{1}] 当前无响应（高负载常态），不单独处理，持续至无进展超时再判（本块已运行 {2}s）。", a, b, (DateTime.Now - startT).TotalSeconds.ToString("F0")));
+                                LogInfo(Localizer.Tf("log.fr.noRespInfo", "块[{0},{1}] 当前无响应（高负载常态），不单独处理，持续至无进展超时再判。", a, b));
                                 loggedNoResp = true;
                             }
                         }
