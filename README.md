@@ -39,21 +39,27 @@ A Cinema 4D watchdog + multi-task per-frame/chunk render scheduler (Windows desk
 - **挂起=无进展超时** / Hang = no-progress timeout  
   GUI 高负载"无响应"不杀进程；只要产物仍有写入活动（新帧落定或文件更新中）就持续重置计时，块内逐帧产出不空等；超过无进展超时且完全无产物写入才杀进程重试（首现记录、下一轮复查确认）。超时设为 0 即关闭无进展检测（永不因挂起杀进程）。  
   Under heavy load "not responding" is normal; any output write activity (a settled frame or a file being written) keeps resetting the timer, so multi-frame chunks never idle-wait. The process is killed only after the no-progress timeout with zero output writes (first seen, then re-checked next round). Setting the timeout to 0 disables no-progress detection entirely (never kills for hanging).
+- **顶栏实时占用率** / Real-time usage in top bar  
+  语言下拉右侧常驻显示设备级 `CPU x%  GPU x%  VRAM x%`（PDH + DXGI，零依赖），读不到显示 `--%`。  
+  A live `CPU x%  GPU x%  VRAM x%` readout sits in the top bar (PDH + DXGI, zero dependency); unavailable paths show `--%`.
 - **块间散热** / Inter-chunk cooldown  
-  无渲染进程的空载等待按结果插入 1 / 30 / 60s；自然退出后为「帧间冷却 + 检查间隔」= 60+30=90s，兼顾满载散热。块内 N 帧连渲不插入冷却。  
-  Idle waits with no render process: 1 / 30 / 60 s by outcome; after a normal exit it is cooldown + check interval = 60+30 = 90 s. No idle wait inside a chunk.
+  无渲染进程的空载等待按结果插入 10 / 30 / 60s；自然退出后为「帧间冷却 + 检查间隔」= 60+30=90s，兼顾满载散热。块内 N 帧连渲不插入冷却。  
+  Idle waits with no render process: 10 / 30 / 60 s by outcome; after a normal exit it is cooldown + check interval = 60+30 = 90 s. No idle wait inside a chunk.
 - **熔断跳任务** / Circuit breaker skips the task  
   连续多块在起点即失败且无进展 → 判全局问题（资产缺失/未烘缓存/授权），跳过当前任务继续下一个，不再终止整场。  
   Consecutive no-progress chunk starts indicate a global issue (missing asset / unbaked cache / license); the current task is skipped and the queue continues.
+- **启动前清扫** / Pre-launch sweep  
+  队列启动前与每块启动前都扫描同名渲染进程：本工具遗留的直接清；非本工具启动的弹窗询问「照杀 / 停止队列」，10 分钟无操作默认照杀（C4D 单例限制，不杀就起不来）。  
+  Before the queue and every block, same-name render processes are swept: tool-owned leftovers are killed directly; foreign ones trigger a dialog (kill / abort queue) with a 10-minute default-to-kill countdown (C4D single-instance limit).
 - **多语言** / Localization  
   简体中文/繁體中文/English，界面与后续日志一并切换。  
   zh-CN / zh-HK / en-US, switching UI and subsequent logs together.
 - **配置持久化** / Persistent settings  
   所有参数存 `settings.xml`，重启恢复。  
   All parameters are saved to `settings.xml` and restored on restart.
-- **渲染时防睡眠** / Prevent sleep during render  
-  运行期间置系统执行状态阻止睡眠（不影响关屏），顶部“阻止睡眠”复选框可随时开关，停止/异常/关窗即恢复。  
-  While running, the app asserts the system execution state to block sleep (screen blanking unaffected); a top "Prevent sleep" checkbox toggles it live, and stopping / error / closing releases it.
+- **渲染时防睡眠与熄屏** / Prevent sleep & display-off during render  
+  运行期间置系统执行状态阻止睡眠并保持显示器点亮（避免熄屏后 C4D 2027 启动卡在启动画面）；屏幕保护程序保留不干预。顶部"阻止睡眠"复选框可随时开关，停止/异常/关窗即恢复。  
+  While running, the app asserts the system execution state to block sleep and keep the display on (prevents C4D 2027 from stalling on the splash screen after screen-off); the screen saver is left untouched. A top "Prevent sleep" checkbox toggles it live, and stopping / error / closing releases it.
 - **单实例** / Single instance  
   同一 exe 只允许运行一份，重复启动会静默退出。  
   Only one instance of the exe may run; duplicate launches exit silently.
@@ -124,11 +130,12 @@ Render Server GUI/
 │  ├─ FrameScanner.cs          命名展开、落定判定、目录快照 / naming, settle checks, directory scans
 │  ├─ FrameStateMap.cs         任务级帧状态表 / per-task frame state table
 │  ├─ C4dPathLocator.cs        主程序与异常记录路径自动定位 / exe & bug-report path auto-detection
-│  ├─ C4dRenderSettingsReader.cs 读取 .c4d 二进制渲染设置（输出/帧范围，内存映射/7GB）/ read render settings from .c4d binary
+│  ├─ C4dRenderSettingsReader.cs 读取 .c4d 二进制渲染设置（输出/帧范围，内存映射单趟块扫描）/ read render settings from .c4d binary
 │  ├─ FileLogger.cs            落盘日志与诊断埋点 / file logging & diagnostics
 │  ├─ FrameSpec.cs             帧串解析与连续段拆分 / frame-list parsing & arithmetic-run split
 │  ├─ ProcessHealth.cs         健康信号 / health signals
-│  ├─ KeepAwake.cs             渲染时阻止系统睡眠 / prevent sleep during render
+│  ├─ HardwareProbe.cs         设备级 CPU/GPU/显存占用率探针（PDH + DXGI）/ device-level usage probe
+│  ├─ KeepAwake.cs             渲染时阻止系统睡眠与熄屏 / prevent sleep & display-off during render
 │  └─ Localizer.cs             多语言 / i18n
 ├─ UI/MainForm.cs(+Designer)   界面（自适应布局）/ UI (adaptive layout)
 ├─ UI/LoadingDialog.cs         读取工程时的异步进度提示 / async progress dialog for project loading
